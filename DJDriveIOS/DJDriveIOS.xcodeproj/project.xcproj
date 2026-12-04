@@ -14,7 +14,7 @@
     { "kind": "folder", "path": "DJDriveIOS", "target-membership": [ "DJDriveIOS" ] },
     { "kind": "folder", "path": "DJDriveIOSTests", "target-membership": [ "DJDriveIOSTests" ] },
     { "kind": "folder", "path": "DJDriveIOSUITests", "target-membership": [ "DJDriveIOSUITests" ] },
-    { "kind": "folder", "path": "Config", "target-membership": [ "DJDriveIOS" ] },
+    { "kind": "folder", "path": "Config" },
     {
       "kind": "group",
       "name": "Products",
