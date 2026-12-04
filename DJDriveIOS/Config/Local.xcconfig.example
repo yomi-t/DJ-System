@@ -1,0 +1,5 @@
+// このファイルを同じフォルダに Local.xcconfig という名前でコピーし、自分の値を書く。
+// Local.xcconfig は .gitignore 済みなのでコミットされない。
+//
+// Team ID は Xcode の Settings > Accounts、または Apple Developer サイトの Membership で確認できる。
+DEVELOPMENT_TEAM = XXXXXXXXXX

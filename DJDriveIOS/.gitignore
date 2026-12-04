@@ -35,3 +35,4 @@ fastlane/test_output/
 .env
 .env.*
 *.local.xcconfig
+Config/Local.xcconfig
