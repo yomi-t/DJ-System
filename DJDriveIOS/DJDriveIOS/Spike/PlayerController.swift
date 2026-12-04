@@ -92,9 +92,12 @@ final class PlayerController {
     /// 注: 実機で Entry.id は安定しないことが分かった（積んだときの ID と、再生が始まったときの ID が違う）。
     ///     ID で見分けると自前の曲を「ステーションの曲」と誤認し、同じ曲を延々と積み直していたため、曲ID + 並び順で見分ける。
     @ObservationIgnored private var insertedOurs: [MusicItemID] = []
-    /// 積んだ / 開始したステーションの種の曲ID。ステーションの1曲目が種の曲そのものなら飛ばすために使う。
+    /// 当日すでに流れた曲（自前の曲 + ステーションの曲）の曲ID。ステーションが同じ曲を流したら飛ばすために使う。
     /// 実機で、曲から作ったステーションは1曲目がその曲自身になり、さっき流れた曲がもう一度流れていた。
-    @ObservationIgnored private var pendingSeedSkipID: MusicItemID?
+    @ObservationIgnored private var playedSongIDs: Set<MusicItemID> = []
+    /// 連続して自動スキップした回数。ステーションが同じ曲ばかり返すときに無限にスキップしないための上限用。
+    @ObservationIgnored private var consecutiveAutoSkips = 0
+    private let maxConsecutiveAutoSkips = 5
     /// 最後の曲の末尾付近まで再生したのを見た（フォールバックの終了検知用）
     @ObservationIgnored private var sawNearEndOfLast = false
     /// 現在のエントリが一度でも playing になったか（読み込み直後の stopped を「終了」と誤判定しないため）
@@ -179,21 +182,28 @@ final class PlayerController {
             } else {
                 logger.log("station", "station track: '\(entry.title)' (\(entry.subtitle ?? ""))")
             }
-            // ステーションの1曲目が種の曲そのものなら飛ばす（1回だけ判定する）
-            if let seedID = pendingSeedSkipID {
-                pendingSeedSkipID = nil
-                if songID(of: entry) == seedID {
-                    logger.log("station", "SEED SKIP: station started with its seed '\(entry.title)'. skipping to next")
-                    enqueueMirror("skip seed track") {
+            // ステーションが、当日すでに流れた曲 / これから流れる自前の曲と同じ曲を流したら飛ばす。
+            // （種の曲から始まるケースもこれで飛ばせる）
+            if let id = songID(of: entry) {
+                let isDuplicate = playedSongIDs.contains(id) || songsToday.contains { $0.id == id }
+                if isDuplicate, consecutiveAutoSkips < maxConsecutiveAutoSkips {
+                    consecutiveAutoSkips += 1
+                    logger.log("station", "DUP SKIP (\(consecutiveAutoSkips)/\(maxConsecutiveAutoSkips)): '\(entry.title)' already played or queued today. skipping to next")
+                    enqueueMirror("skip duplicate station track") {
                         do {
                             try await self.player.skipToNextEntry()
                         } catch {
-                            self.logger.log("error", "seed skip failed: \(error)")
+                            self.logger.log("error", "dup skip failed: \(error)")
                         }
                     }
                     return  // 次のエントリ変更で改めて処理する
                 }
+                if isDuplicate {
+                    logger.log("station", "DUP SKIP limit reached. playing '\(entry.title)' anyway")
+                }
+                playedSongIDs.insert(id)
             }
+            consecutiveAutoSkips = 0
         }
 
         if modeBefore == .station, mode == .queue {
@@ -207,7 +217,8 @@ final class PlayerController {
         for skipped in upcoming[..<index] { played.append(skipped) }
         nowPlaying = upcoming[index]
         insertedOurs.removeFirst(min(index + 1, insertedOurs.count))
-        pendingSeedSkipID = nil
+        playedSongIDs.insert(upcoming[index].song.id)
+        consecutiveAutoSkips = 0
         upcoming.removeSubrange(0...index)
         mode = .queue
         stationSeedTitle = nil
@@ -379,7 +390,6 @@ final class PlayerController {
             //         失敗する場合は下のフォールバック（終了検知 → startStation）に任せる。
             try await player.queue.insert(station, position: .tail)
             stationSeedTitle = seed.title
-            pendingSeedSkipID = seed.id
             logger.log("station", "NEXT = station '\(station.name)' seed='\(seed.title)'")
             return true
         } catch {
@@ -546,7 +556,6 @@ final class PlayerController {
             nowPlaying = nil
             insertedOurs = []
             stationSeedTitle = seed.title
-            pendingSeedSkipID = seed.id
             mode = .station
             player.queue = ApplicationMusicPlayer.Queue(for: [station])
             try await player.play()
