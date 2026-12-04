@@ -269,30 +269,14 @@ App
 
 ## 8. リポジトリ構成
 
-```
-DJDriveIOS/          iOS アプリ（既存）
-web/                 Next.js（既存）
-server/              api Worker と Room Durable Object（新規。wrangler）
-  src/index.ts         ルーティング、検索プロキシ、JWT
-  src/room.ts          Room Durable Object
-  src/protocol.ts      メッセージの型
-docs/
-```
+[structure.md](./structure.md) にまとめた。
 
-- メッセージの型は `server/src/protocol.ts` に置き、Web からも読み込む。iOS 側は同じ形の `Codable` を手で書く
-- テスト: server は `@cloudflare/vitest-pool-workers` で Durable Object を動かして試す。iOS は PlayerEngine の単体テスト
+- メッセージの型は `protocol/`（`@dj/protocol`）に置き、server と web から読み込む。iOS 側は同じ形の `Codable` を手で書き、`protocol/fixtures/` のサンプル JSON でテストする
+- テスト: server は `@cloudflare/vitest-pool-workers` で Durable Object を動かして試す。iOS は PlayerEngine を偽プレイヤーで単体テストする
 
 ## 9. 進め方
 
-| 段階 | 内容 | 終わったと言える状態 |
-|---|---|---|
-| 1 | server: ルーム作成、参加、WebSocket、追加 / 並べ替え / 削除、snapshot | curl と wscat で一通り動く |
-| 2 | Web: 参加、キュー、検索と追加 | スマホから追加でき、複数の画面に同時に出る |
-| 3 | iOS: ルーム作成、QR、接続、PlayerEngine の移植 | 追加した曲が流れ、ステーションに切り替わる |
-| 4 | 再生操作（Web から）、iOS からの検索・追加・並べ替え・削除、再生履歴、ブロック、リンク再発行、作成数の制限、プレイリスト保存 | 要件 4 章がすべて動く |
-| 5 | 実車での確認（長時間、マップを前面、CarPlay、トンネル） | 要件 5 章の【未決】が埋まる |
-
-検証用の `spike/ws-server` と `claude/spike-playback` ブランチは、段階 3 が終わるまで比較用に残す。
+[plan.md](./plan.md) にまとめた（サブエージェントで並列に進める）。
 
 ## 10. 決まったこと
 
