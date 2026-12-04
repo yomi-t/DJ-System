@@ -8,7 +8,7 @@
 |---|---|
 | 1 | マップを前面にしたまま（本アプリがバックグラウンド）で、`ApplicationMusicPlayer` の再生が 30 分以上続くか |
 | 2 | バックグラウンドで再生中も WebSocket を受信でき、ゲストが追加した曲がキューに入るか |
-| 3 | プレイヤーのキューを「現在 + 決めた次の1つ」だけにして、ステーション再生中に曲が追加されたとき、今の曲を切らずに、終わった直後にその曲へ切り替えられるか（バックグラウンドでも） |
+| 3 | プレイヤーのキューの「現在より後ろ」を upcoming 全体にして、ステーション再生中に曲が追加されたとき、今の曲を切らずに、終わった直後にその曲へ切り替えられるか（バックグラウンドでも） |
 | 4 | CarPlay / ロック画面の Now Playing に曲名・アートワークが出て、再生/一時停止/スキップが効くか |
 | 5 | プレイヤーのキューを編集（挿入・並べ替え・削除）して、サーバー側キューを反映できるか |
 
@@ -18,7 +18,7 @@
 
 - `DJDriveIOS/DJDriveIOS/Spike/` … 検証用の iOS コード（`ContentView` は Queue / Search / Log / Settings のタブ）
   - `SpikeLogger.swift` … ログ（画面 + `Documents/spike-log.txt` に追記。Log タブの共有ボタンで書き出し）
-  - `PlayerController.swift` … 自前キュー、「次の1曲だけ決める」同期（syncNext）、ステーション、リモートコマンド
+  - `PlayerController.swift` … 自前キュー、「upcoming 全体を確定させる」同期（syncNext）、ステーション、リモートコマンド
   - `WebSocketClient.swift` … WebSocket（自動再接続・20 秒 ping）
   - `AuthModel.swift` / `SpikeServices.swift` / 各 View
 - `spike/ws-server/` … 検証用の WebSocket 中継サーバー（Cloudflare Worker + Durable Object）
@@ -60,7 +60,7 @@ Log タブに `時刻 [カテゴリ] 内容` で出る。主なカテゴリ:
 | `scene` | scenePhase の変化（active / inactive / background） |
 | `player` | playbackStatus の変化、play/pause/skip の要求 |
 | `entry` | 現在エントリの変化（曲名・曲ID・モード） |
-| `queue` | 追加・並べ替え・削除、`NEXT = '曲名' (upcoming)`、`player after current: [...]`（次を決めた後の後続エントリ） |
+| `queue` | 追加・並べ替え・削除、`UPCOMING SET (N): [...]`、`player after current: [...]`（後ろを決めた後の後続エントリ） |
 | `station` | ステーション開始、`NEXT = station ...` / `NEXT = station (kept)`、`SWITCH DONE ... actual - predictedEnd = ±x.xxs`（切り替え精度） |
 | `ws` | 接続・切断・受信・ping・再接続 |
 | `heartbeat` | 60 秒ごと。`gap` が 60 を大きく超えたらタイマーが止まっていた（サスペンドされていた）印 |
@@ -92,22 +92,22 @@ Log タブに `時刻 [カテゴリ] 内容` で出る。主なカテゴリ:
 1. 質問1 の再生中（アプリはバックグラウンド）に、別端末のブラウザでサーバーの `/` を開き、曲IDを送る。
 2. 数秒以内に曲が追加されたか、アプリに戻って Log を確認:
    - `ws` に `recv: {"type":"add",...}` が **送信した時刻付近で**記録されているか（戻ったときにまとめて出ていないか）
-   - `queue` に `add ...` と（次が変わるなら）`NEXT = ...`、`player after current: [...]` が出ているか
+   - `queue` に `add ...` と `UPCOMING SET ...`、`player after current: [...]` が出ているか
    - `ws` の `ping ok` が 20 秒おきに出ていたか。`receive error` / `reconnect` が出ていないか
 3. 再生を **一時停止して** 5〜10 分放置してから同様に送信し、一時停止中はどうなるか（接続が切れる・再接続の時刻）も記録する。
 4. 機内モード等で数十秒切断 → 復帰して自動再接続されるかも見る（バックオフが `reconnect in Ns` で出る）。
 
-### 質問3: 「次の1曲だけ決める」とステーション → 追加曲の切り替え
+### 質問3: 「upcoming 全体を確定させる」とステーション → 追加曲の切り替え
 
-基本ルール: プレイヤーのキューは「現在 + 次の1つ」。次 = `upcoming` の先頭、無ければステーション。ログの `player after current: [...]` で確認する。
+基本ルール: プレイヤーのキューの「現在より後ろ」= `upcoming` 全体。`upcoming` が空ならステーション。ログの `player after current: [...]` で確認する。
 
 1. キューに 1 曲だけ入れて再生する。`queue` ログに `NEXT = station '...' seed='...' ` が出て、`player after current` にステーションが入っているか確認（upcoming が空なので次はステーション）。
 2. その曲が終わると、ステーションの曲が始まる（`STATION STARTED with ...`、Queue タブに `STATION MODE`）。ステーションが後続を補充し続けているか（`NEXT = station (kept)` / `current station is feeding`）。
-3. ステーションの曲の途中（残り 30 秒以上）でブラウザから曲を追加する。`added during station: current track remaining ~NN s` と `NEXT = '曲名' (upcoming)` が出る。
+3. ステーションの曲の途中（残り 30 秒以上）でブラウザから曲を追加する。`added during station: current track remaining ~NN s` と `UPCOMING SET (1): [曲名]` が出る。
 4. **今のトラックが最後まで流れ、その直後に追加曲が始まるか**を耳で確認。`SWITCH DONE. added N s ago. actual - predictedEnd = ±x.xx s` を記録（0 に近いほど良い）。
 5. 追加曲の「後ろ」にステーションの曲が現れていないか（`player after current`）。現れても次より先なので問題ない。追加曲が終わったとき、upcoming が空ならその曲が続くか（`NEXT = station (kept)`）、後続が無ければ新しいランダムな種でステーションが取得されるか確認。
-6. **アプリをバックグラウンドにして**（画面ロックも）、1〜5 を繰り返す。アプリが止まっていても iOS が次の曲へ進むか（`heartbeat` の gap と合わせて確認）。
-7. upcoming に 3 曲入れて再生し、並べ替えて先頭を変える → `NEXT` が新しい先頭に変わるか。先頭の曲を削除 → 次が 2 番目（または upcoming が空ならステーション）に変わるか。
+6. **アプリをバックグラウンドにして**（画面ロックも）、1〜5 を繰り返す。アプリが止まっていても、積んである upcoming の曲が全部流れ、その後ステーションへ進むか（`heartbeat` の gap と合わせて確認）。
+7. upcoming に 3 曲入れて再生し、並べ替える → `UPCOMING SET` が新しい並びになり、その順に流れるか。曲を削除 → 削除した曲が流れないか（全部消したら次はステーションになるか）。
 8. 再生中に曲を追加（upcoming が空→1 曲）して、次が「ステーションから追加曲」に置き換わるか。
 9. 「今すぐステーション開始（テスト）」→ ステーション再生中に曲を追加 → 3〜4 と同じ動作か。
 
@@ -122,10 +122,10 @@ Log タブに `時刻 [カテゴリ] 内容` で出る。主なカテゴリ:
 
 ### 質問5: プレイヤーキューの編集
 
-1. 5 曲以上をキューに入れて再生開始（プレイヤーには最初の 1 曲だけ読み込まれ、次の 1 つが積まれる）。
-2. Queue タブで **追加**（再生中に追加）。先頭が変わらなければ何も起きず、upcoming が空だったときだけ `NEXT = ...` が出ることを確認。
-3. 編集ボタンから **並べ替え**（先頭を入れ替える）→ `NEXT = '新しい先頭'` と `player after current: [...]`、現在曲が途切れないこと、次に流れる曲が並べ替え後の先頭であることを確認。
-4. スワイプで **先頭を削除** → 同様に確認。削除した曲が流れないこと。
+1. 5 曲以上をキューに入れて再生開始（プレイヤーに upcoming 全体が読み込まれる。`player after current` で確認）。
+2. Queue タブで **追加**（再生中に追加）。`UPCOMING SET` で追加曲が末尾に入った並びになるか確認。
+3. 編集ボタンから **並べ替え** → `UPCOMING SET` と `player after current: [...]` が新しい並びか、現在曲が途切れないこと、その順に流れることを確認。
+4. スワイプで **削除** → 同様に確認。削除した曲が流れないこと。
 5. 「プレイヤーキューをログに出力」で `player.queue.entries` と自前キューを見比べる。
 6. 重複追加（同じ曲を 2 回）・連続して素早い並べ替え・再生中の最後の曲を削除、も試す。
 
