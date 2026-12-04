@@ -98,6 +98,8 @@ final class PlayerController {
     /// 連続して自動スキップした回数。ステーションが同じ曲ばかり返すときに無限にスキップしないための上限用。
     @ObservationIgnored private var consecutiveAutoSkips = 0
     private let maxConsecutiveAutoSkips = 5
+    /// 直前の observe で見た再生位置。同じ曲のエントリ変更が「同じ曲の再生し直し」か「ID が変わっただけ」かを見分ける。
+    @ObservationIgnored private var lastPlaybackTime: TimeInterval = 0
     /// 最後の曲の末尾付近まで再生したのを見た（フォールバックの終了検知用）
     @ObservationIgnored private var sawNearEndOfLast = false
     /// 現在のエントリが一度でも playing になったか（読み込み直後の stopped を「終了」と誤判定しないため）
@@ -151,6 +153,7 @@ final class PlayerController {
             entryArtwork = entry?.artwork
             handleEntryChange(entry, source: source)
         }
+        lastPlaybackTime = player.playbackTime
         checkQueueExhausted()
     }
 
@@ -170,9 +173,14 @@ final class PlayerController {
         } else if let idx = upcoming.firstIndex(where: { matches(entry, song: $0.song) }) {
             logger.log("queue", "advance: player skipped \(idx) of our items (desync?) -> promoting index \(idx)")
             promote(at: idx)
-        } else if let np = nowPlaying, matches(entry, song: np.song) {
+        } else if let np = nowPlaying, matches(entry, song: np.song),
+                  !(lastPlaybackTime > 5 && player.playbackTime < 3) {
             // 同じ曲のまま（entry ID だけ変わった）。何もしない
+            // 実機で、キューを変更すると再生中の曲のエントリIDが変わり、エントリ変更として届くことがある（再生位置は続いている）。
         } else {
+            // ここに来るのは「自前の曲ではない」か、「さっきまで流れていた自前の曲が頭から流れ直した」場合。
+            // 後者は実機で確認: 種の曲から作ったステーションの1曲目が種の曲そのもので、同じ曲が2回続いた（14:34:42）。
+            // どちらもステーションのトラックとして扱い、下の重複判定でスキップする。
             // 自前の曲ではない = ステーションのトラック
             if let np = nowPlaying { played.append(np) }
             nowPlaying = nil
