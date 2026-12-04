@@ -111,7 +111,7 @@
 | Web | Next.js（Cloudflare 上にデプロイ。OpenNext for Cloudflare） |
 | API | Cloudflare Workers |
 | リアルタイム同期 | Durable Objects（1ルーム = 1オブジェクト、WebSocket） |
-| 永続化 | D1（ルーム、ユーザー、履歴）。必要に応じて Durable Object のストレージを併用 |
+| 永続化 | Durable Object の SQLite（ルームごと）。D1 は MVP では使わない（[design.md](./design.md) 1章） |
 | Apple Music API | 開発者トークン（JWT）を Workers で発行し、カタログ検索に使う |
 
 ## 7. 前提と制約

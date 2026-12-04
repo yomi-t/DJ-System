@@ -1,0 +1,311 @@
+# DJ-System 本実装の設計（ドラフト）
+
+> 前提: [requirements.md](./requirements.md) の要件と、`claude/spike-playback` ブランチでの実機検証の結果。
+> 【決めたい】の印がある項目は、実装前に決めたいこと。
+
+## 1. 全体構成
+
+```mermaid
+flowchart LR
+    subgraph Car[車内]
+        iOS["iOS アプリ（ホスト）<br/>ApplicationMusicPlayer"]
+        Web["Web 版（ゲスト・ホスト）<br/>Next.js"]
+    end
+    subgraph CF[Cloudflare]
+        Front["web Worker<br/>Next.js（OpenNext）"]
+        API["api Worker<br/>HTTP ルーティング / 検索プロキシ / JWT 発行"]
+        DO[("Room Durable Object<br/>1ルーム = 1オブジェクト<br/>SQLite に保存")]
+    end
+    AM[Apple Music API]
+    Web -->|ページ| Front
+    Web -->|"HTTP（参加・検索）"| API
+    Web <-->|WebSocket| DO
+    iOS <-->|WebSocket| DO
+    API --> DO
+    API -->|カタログ検索| AM
+    iOS -->|MusicKit| AM
+```
+
+| 部品 | 役割 |
+|---|---|
+| web Worker | Next.js の画面。データは持たない |
+| api Worker | `/api/*` の受付。ルームの Durable Object へ転送。Apple Music の検索をプロキシする |
+| Room Durable Object | ルームの状態の**唯一の正**。キュー、参加者、操作履歴、再生履歴を SQLite に持つ。WebSocket を束ねる（Hibernation API） |
+| iOS アプリ | 再生担当。サーバーのキューをプレイヤーへ反映し、「何が再生され始めたか」をサーバーへ報告する |
+
+### D1 は使わない（MVP）
+
+要件の技術構成では D1 を挙げていたが、MVP では不要にできる。
+
+- ルームの特定は、URL に入れたルーム ID から `idFromName(roomId)` で Durable Object を引けば済む（全体の索引がいらない）
+- ホストが持つルームの一覧は、iOS アプリの端末内に保存する
+- 横断的な検索や集計が必要になったら D1 を足す
+
+### ドメイン 【決めたい】
+
+Web と API を同じドメインに置く（例: `dj.example.com` の `/api/*` を api Worker、それ以外を web Worker）と、CORS と Cookie の扱いが楽になる。独自ドメインが用意できるまでは `*.workers.dev` の2つのホストで動かし、CORS を許可する。
+
+## 2. 識別と認証
+
+| 誰 | 持つもの | 保存場所 |
+|---|---|---|
+| ホスト（iOS） | `hostToken`（ルーム作成時に発行、256bit のランダム値） | iOS のキーチェーン |
+| 参加者（Web） | `memberId` と `memberToken`（参加時に発行） | ブラウザの localStorage（ルームごと） |
+| 招待リンク | `inviteKey`（ランダム値。再発行で差し替え） | URL の中 |
+
+- サーバーにはトークンのハッシュ（SHA-256）だけを保存する
+- 招待リンク: `https://<web>/r/{roomId}/{inviteKey}`。参加すると `memberToken` を保存し、`/r/{roomId}` へ移る
+- リンクの再発行: `inviteKey` を差し替える。古いリンクからは新しく参加できない。すでに参加している人はそのまま操作できる 【決めたい: 再発行で既存の参加者も締め出すか】
+- ホストが Web 版から曲を追加するときは、ふつうの参加者として参加する（ブロックなどホストの操作は iOS アプリで行う）
+- ブロック: その参加者の `memberToken` を無効にし、接続中の WebSocket を閉じる。ニックネーム方式なので完全ではない（要件 7 の通り）
+- ルーム作成の乱用対策 【決めたい】: MVP は api Worker で IP ごとの回数制限だけ。公開時に App Attest などを検討する
+
+## 3. データモデル（Room Durable Object の SQLite）
+
+```sql
+-- ルーム（1行だけ）
+room(id, name, created_at, host_token_hash, invite_key_hash, rev)
+
+-- 参加者
+members(id, nickname, role,            -- role: host | guest
+        token_hash, blocked, created_at, last_seen_at)
+
+-- キューの曲（追加された曲はすべて残し、状態で区別する）
+queue_items(id,                        -- サーバーが発行する ID（ULID）
+            song_id, title, artist, artwork_url, duration_ms,
+            added_by, added_at,
+            position,                  -- upcoming 内の並び（整数。操作のたびに振り直す）
+            status)                    -- upcoming | playing | played | removed
+
+-- 操作履歴（誰が何をしたか、元に戻すため）
+ops(seq, type, actor_id, item_id, payload_json, created_at,
+    undone_by_seq)                     -- 元に戻された場合、その操作の seq
+
+-- 再生履歴（ステーションの曲も含む）
+plays(id, source,                      -- queue | station
+      item_id,                         -- source = queue のとき
+      song_id, title, artist, artwork_url,
+      station_seed_song_id,            -- source = station のとき
+      started_at, ended_at,
+      end_reason)                      -- finished | skipped | dup_skipped | unknown
+
+-- 再生状態（1行だけ。iOS からの報告で更新）
+player_state(status,                   -- playing | paused | stopped
+             mode,                     -- idle | queue | station
+             current_play_id, position_ms, reported_at,
+             player_connected)
+```
+
+- `rev` はルーム全体の版数。状態が変わるたびに1増やす
+- 1ルームの曲は多くても数百曲なので、並びは整数の `position` を振り直すだけで足りる
+- 曲名やアートワークは追加時に保存しておく（毎回 Apple Music に問い合わせない）。曲の情報はサーバーが Apple Music API から取り直す（クライアントが送った値は信用しない）
+- 「当日の曲」（ステーションの種、重複スキップの判定に使う）= そのルームの `queue_items` のうち `removed` 以外
+
+## 4. 通信
+
+### 4.1 HTTP（api Worker）
+
+| メソッドとパス | 誰が | 内容 |
+|---|---|---|
+| `POST /api/rooms` | iOS | ルーム作成。`{roomId, hostToken, inviteUrl}` を返す |
+| `POST /api/rooms/{id}/join` | Web | `{inviteKey, nickname}` → `{memberId, memberToken}` |
+| `POST /api/rooms/{id}/invite` | iOS | リンクの再発行。新しい `inviteUrl` を返す |
+| `GET /api/rooms/{id}/search?term=` | Web | カタログ検索（参加者のトークンが必要。誰でも使える中継にしないため） |
+| `GET /api/rooms/{id}/ws` | 両方 | WebSocket に切り替え、Durable Object へ渡す |
+
+### 4.2 WebSocket
+
+接続したら最初に `hello` を送って認証する。トークンを URL に入れない（ログに残るため）。認証が済むまで他のメッセージは受け付けない。
+
+**状態はまるごと送る方式にする。** 1ルームの状態は数 KB と小さいので、差分を当てる仕組みは作らない。クライアントでの状態のずれが起きにくい。
+
+```
+client → server
+  hello          { token, role: "member" | "player", lastRev? }
+  queue.add      { clientOpId, songId }
+  queue.move     { clientOpId, itemId, afterItemId | null }   // null = 先頭へ
+  queue.remove   { clientOpId, itemId }
+  op.undo        { clientOpId, seq }
+  player.command { clientOpId, command: "play" | "pause" | "skip", expectedPlayId? }
+  member.block   { clientOpId, memberId, blocked }             // ホストだけ
+
+  // iOS（role = player）だけ
+  player.started { clientOpId, source, itemId? | track{songId,…}, seedSongId?, at }
+  player.ended   { clientOpId, playId, reason, at }
+  player.state   { status, mode, positionMs, at }
+
+server → client
+  snapshot  { rev, room, members, upcoming[], nowPlaying, recentPlays[], recentOps[] }
+  update    { rev, upcoming?, nowPlaying?, members?, op? }      // 変わった部分を丸ごと
+  ack       { clientOpId, ok, error? }
+  command   { command, expectedPlayId?, from }                  // iOS へだけ
+```
+
+- 位置は番号ではなく「どの曲の後ろか」（`afterItemId`）で指定する。同時に誰かが並べ替えても、意図からずれにくい
+- `clientOpId` はクライアントが付ける ID。サーバーは同じ ID の操作を2回実行しない（再送しても安全）
+- 再接続したら `hello` → `snapshot` で全部取り直す。`update` の `rev` が飛んでいたら `snapshot` を取り直す
+- 接続を保つため、クライアントは 30 秒ごとに ping を送る（Durable Object は `setWebSocketAutoResponse` で答え、起きなくて済む）
+
+### 4.3 再生操作の流れ
+
+```mermaid
+sequenceDiagram
+    participant G as Web（ゲスト）
+    participant DO as Room DO
+    participant P as iOS（player）
+    G->>DO: player.command skip（expectedPlayId = 今の曲）
+    DO->>P: command skip
+    P->>P: 今の曲が expectedPlayId なら skipToNextEntry
+    P->>DO: player.ended（skipped）/ player.started（次の曲）
+    DO-->>G: update（nowPlaying, upcoming）
+```
+
+- `expectedPlayId` で、2人が同時にスキップしても2曲飛ばないようにする
+- iOS がつながっていないときは `ack { ok: false, error: "player_offline" }` を返し、Web に「ホストのアプリがオフライン」と出す
+- iOS からの `player.started` は「事実」として必ず受け入れる。たとえばゲストが削除した直後に、その曲が iOS で始まってしまった場合も、その曲を `playing` に戻して記録する
+
+## 5. 元に戻す（Undo）
+
+- 対象は `queue.add` / `queue.move` / `queue.remove`。履歴の各行に「元に戻す」を出す（直前の操作に限らない）
+- 元に戻す操作もそれ自体が1つの操作として履歴に残る。やり直し（Redo）は作らない
+- 元に戻せないとき: 曲が再生中か再生済み / すでに元に戻されている。`ack` でエラーを返す
+
+| 操作 | 元に戻すと |
+|---|---|
+| 追加 | その曲を削除する |
+| 削除 | 削除前に前にあった曲の後ろへ戻す（その曲も無くなっていれば、近いところへ） |
+| 並べ替え | 移動前に前にあった曲の後ろへ戻す |
+
+## 6. Apple Music
+
+### 6.1 開発者トークン（Web の検索用）
+
+- api Worker が ES256 の JWT を作る（WebCrypto で署名）。有効期限は 12 時間程度にし、Worker のメモリに置いて使い回す
+- 秘密鍵（.p8）、Team ID、Key ID は `wrangler secret` に入れる。**リポジトリには絶対に入れない**（ローカルは `.dev.vars`。gitignore 済みにする）
+- iOS アプリは MusicKit が自動でトークンを用意するので、サーバーのトークンは使わない
+
+### 6.2 検索
+
+- `GET https://api.music.apple.com/v1/catalog/jp/search?types=songs&term=…&limit=25`
+- Cache API で同じ語の結果を数分キャッシュする
+- 参加者ごとに回数制限（例: 1分 30 回）
+
+## 7. iOS アプリ
+
+### 7.1 構成
+
+```
+App
+├─ RoomListView / CreateRoom            ルームの一覧と作成
+└─ RoomView                             再生中、操作、キュー、QR、参加者、履歴、保存
+     │
+     ├─ RoomStore        (@Observable)  サーバー状態の写し（snapshot / update）。rev を管理
+     ├─ RoomConnection                  WebSocket。再接続（間隔を延ばしながら）、ping、未送信の報告の再送
+     ├─ PlayerEngine     (@Observable)  検証版 PlayerController の後継。ApplicationMusicPlayer を持つ唯一の場所
+     │    ├─ QueueSyncer                upcoming 全体をプレイヤーへ反映
+     │    ├─ StationService             種の選択、ステーションの取得、重複スキップ
+     │    └─ PlayerDriving (protocol)   ApplicationMusicPlayer を包む。テストでは偽物に差し替える
+     ├─ SongResolver                    songId → MusicKit の Song（キャッシュ、まとめて取得）
+     ├─ PlaylistExporter                MusicLibrary へプレイリストを作る
+     └─ LocalStore                      ルーム一覧、最後の snapshot（ファイル）、hostToken（キーチェーン）
+```
+
+- Swift 6、`@Observable`、既定のアクター分離は MainActor（検証版と同じ設定）
+- データの流れは一方向にする: サーバー → RoomStore → PlayerEngine → プレイヤー。PlayerEngine が見たこと（曲が始まった、終わった）は RoomConnection 経由でサーバーへ送り、サーバーからの `update` で RoomStore に戻ってくる
+- iOS アプリ内でのキュー操作（並べ替え、削除）も、Web と同じくサーバーへ送るだけにする。手元で直接書き換えない
+
+### 7.2 PlayerEngine（検証で分かったことを引き継ぐ）
+
+基本ルールは検証版と同じ: **プレイヤーのキューの「現在より後ろ」を upcoming 全体と同じ並びにし、upcoming が空ならステーションを積む。**
+
+| 検証で分かったこと | 本実装での扱い |
+|---|---|
+| `Entry.id` は安定しない（積んだときと再生中で変わる） | エントリは曲 ID と並び順で照合する。積んだ自前の曲の並び（`insertedOurs`）を覚えておく |
+| まとめて `Queue(for:)` を作ると、直後の `entries` にまだ反映されていない | 再生開始時は先頭の1曲だけを積み、残りは1曲ずつ `insert(.tail)` し、反映を待つ（最大 3 秒） |
+| 読み込み直後に一瞬 `.stopped` になる | 「一度再生された」印が付くまでは、止まったと判定しない |
+| ステーションは後ろを消しても補充し直す。補充は自前の曲の後ろに来る | 後ろの先頭 N 曲（N = upcoming の数）が upcoming と同じなら何もしない。その後ろのステーションの曲は気にしない |
+| ステーションが種の曲から始まることがある | 当日の曲・再生済みの曲と同じ曲は自動でスキップ（連続 5 回まで）。履歴には `dup_skipped` で残す |
+| 同じ曲が続けて始まった（ステーションが同じ曲を出した） | 再生位置が 5 秒以上から 3 秒未満に戻ったら、新しい再生として扱う |
+| `MPNowPlayingInfoCenter` は使えない（MusicKit が別プロセスで出す） | Now Playing と CarPlay は MusicKit に任せる |
+| 曲の再生中は、バックグラウンドでも WebSocket を受け取れた | バックグラウンドでも同じ処理を続ける。一時停止が長いとサスペンドされるので、前面に戻ったら再接続して `snapshot` を取り直す |
+
+- upcoming に同じ曲が2回入っていても、並びで照合するので区別できる（重複追加を許可しているため）
+- 検証版では `ApplicationMusicPlayer.shared` を `nonisolated(unsafe)` で持っていた。本実装では `PlayerDriving` の中に閉じ込め、外からは触らない
+- `PlayerDriving` を介すので、「後ろを決め直す」「現在の曲が変わったときの判定」「重複スキップ」は偽のプレイヤーで単体テストを書ける（検証で何度も直した部分なので、テストで固める）
+
+### 7.3 オフライン
+
+- プレイヤーには upcoming 全体を積んであるので、電波が切れても受け取り済みの曲は流れ続ける（要件 5）
+- 切れている間の `player.started` / `player.ended` は手元の送信待ちに溜め、つながったら順に送る（`clientOpId` があるので重複しない）
+- アプリが落ちて起き直したときは、保存してある最後の `snapshot` で画面を出し、つながったら取り直す
+- 切れている間にサーバー側でキューが変わっていたら、再接続後の `snapshot` で `syncNext` をやり直す
+
+### 7.4 プレイリスト保存
+
+- `MusicLibrary.shared.createPlaylist(name:description:items:)` を使う
+- 対象: そのルームの `queue_items` のうち `played` / `playing` / `upcoming`（追加順ではなく、再生された順 → これからの順）。ステーションの曲は含めない
+- 名前の初期値: `DJ 2026/12/04 <ルーム名>`。保存前に変えられる
+
+### 7.5 CarPlay（最低限）
+
+- ApplicationMusicPlayer の Now Playing がそのまま CarPlay に出るはず。車のボタン（一時停止、スキップ）は iOS がプレイヤーへ直接伝える
+- 車のボタンでスキップされたときも、PlayerEngine は「現在の曲が変わった」として扱うので、追加の処理はいらない
+- 実車で確かめる（まだ未確認）
+
+## 8. Web 版
+
+### 8.1 画面
+
+| パス | 画面 |
+|---|---|
+| `/r/[roomId]/[inviteKey]` | 参加（ニックネームを入力）。参加済みならそのまま進む |
+| `/r/[roomId]` | ルーム。下のタブで切り替える |
+
+ルーム画面:
+
+- **再生中**: 曲名、アーティスト、アートワーク、進み具合（iOS の報告から推定）、追加した人。ステーションのときは「ステーション再生中（種: ○○）」と出す。再生 / 一時停止 / スキップのボタン
+- **キュー**: upcoming の一覧（追加した人つき）。ドラッグで並べ替え、スワイプか ⋯ で削除。末尾に「曲を追加」
+- **検索**: 検索欄と結果。タップで追加（追加したことを小さく知らせる）
+- **履歴**: 操作履歴（元に戻すボタンつき）と再生履歴（ステーションの曲は印つき）
+- 上部に接続状態（つながっていない、ホストのアプリがオフライン）
+
+### 8.2 実装
+
+- 画面はほぼクライアントコンポーネント。サーバー側でデータを取ることはほとんどない
+- WebSocket は1つのフック（`useRoom`）にまとめ、`snapshot` / `update` をそのまま状態に入れる。楽観的な先回り表示はしない（返事は速いので、送信中の印を出すだけ）
+- このリポジトリの Next.js 16.5 は以前と仕様が違うところがあるため、書く前に `web/node_modules/next/dist/docs/` を読む（`web/AGENTS.md` の通り）
+
+## 9. リポジトリ構成
+
+```
+DJDriveIOS/          iOS アプリ（既存）
+web/                 Next.js（既存）
+server/              api Worker と Room Durable Object（新規。wrangler）
+  src/index.ts         ルーティング、検索プロキシ、JWT
+  src/room.ts          Room Durable Object
+  src/protocol.ts      メッセージの型
+docs/
+```
+
+- メッセージの型は `server/src/protocol.ts` に置き、Web からも読み込む。iOS 側は同じ形の `Codable` を手で書く
+- テスト: server は `@cloudflare/vitest-pool-workers` で Durable Object を動かして試す。iOS は PlayerEngine の単体テスト
+
+## 10. 進め方
+
+| 段階 | 内容 | 終わったと言える状態 |
+|---|---|---|
+| 1 | server: ルーム作成、参加、WebSocket、追加 / 並べ替え / 削除、snapshot | curl と wscat で一通り動く |
+| 2 | Web: 参加、キュー、検索と追加 | スマホから追加でき、複数の画面に同時に出る |
+| 3 | iOS: ルーム作成、QR、接続、PlayerEngine の移植 | 追加した曲が流れ、ステーションに切り替わる |
+| 4 | 再生操作（Web から）、再生履歴、元に戻す、ブロック、リンク再発行、プレイリスト保存 | 要件 4 章がすべて動く |
+| 5 | 実車での確認（長時間、マップを前面、CarPlay、トンネル） | 要件 5 章の【未決】が埋まる |
+
+検証用の `spike/ws-server` と `claude/spike-playback` ブランチは、段階 3 が終わるまで比較用に残す。
+
+## 11. 決めたいこと（まとめ）
+
+1. 独自ドメインを用意するか（Web と API を同じドメインにするか）
+2. リンクを再発行したとき、すでに参加している人も締め出すか
+3. ルーム作成の乱用対策を MVP でどこまでやるか
+4. iOS アプリからもキューの並べ替えや削除をできるようにするか（MVP では表示だけでもよい）
+5. 元に戻すのは誰でも、誰の操作でもよいか（要件では誰でも並べ替え・削除できるので、そろえるなら誰でも）
