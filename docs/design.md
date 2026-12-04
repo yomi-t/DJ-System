@@ -127,7 +127,7 @@ client → server
   queue.add      { clientOpId, songId }
   queue.move     { clientOpId, itemId, afterItemId | null }   // null = 先頭へ
   queue.remove   { clientOpId, itemId }
-  player.command { clientOpId, command: "play" | "pause" | "skip", expectedPlayId? }
+  player.command { clientOpId, command: "play" | "pause" | "skip" | "previous", expectedPlayId? }
   member.block   { clientOpId, memberId, blocked }             // ホストだけ
   // ※ queue.* と player.command はホスト（iOS）も同じものを送る
 
@@ -163,6 +163,11 @@ sequenceDiagram
 ```
 
 - `expectedPlayId` で、2人が同時にスキップしても2曲飛ばないようにする
+- 前の曲に戻る（`previous`）の決まり:
+  - 今の曲を3秒以上再生していたら、今の曲の頭に戻すだけ（`playbackTime = 0`）
+  - 3秒未満なら、1つ前に流れた曲をもう一度流す。キューの曲でもステーションの曲でもよい。再生履歴には新しい1行として残す
+  - 中断された今の曲がキューの曲なら、`upcoming` の先頭に戻す（`status = upcoming`）。ステーションの曲なら戻さない
+  - iOS 側: プレイヤーのキューに前のエントリが残っていれば `skipToPreviousEntry()`、無ければ前の曲を現在位置に積み直す。検証で `Entry.id` が不安定だったので、どちらでも曲 ID と並びで照合する。**実機で確かめる項目に追加**
 - iOS がつながっていないときは `ack { ok: false, error: "player_offline" }` を返し、Web に「ホストのアプリがオフライン」と出す
 - iOS からの `player.started` は「事実」として必ず受け入れる。たとえばゲストが削除した直後に、その曲が iOS で始まってしまった場合も、その曲を `playing` に戻して記録する
 
