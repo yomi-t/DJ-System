@@ -8,7 +8,7 @@
 
 ```
 DJ-System/
-├─ package.json            npm workspaces（protocol, server, web）【決めたい】
+├─ package.json            npm workspaces（protocol, server, web）。一番上で npm install を1回
 ├─ package-lock.json       全体で1つ
 ├─ protocol/               通信の約束事（型、検証、サンプル JSON）
 ├─ server/                 api Worker + Durable Object
@@ -23,6 +23,14 @@ DJ-System/
    ├─ plan.md              作業計画（並列の分け方）
    └─ ui.md                UI の決まりごと
 ```
+
+### npm workspaces
+
+- 一番上の `package.json` に `"workspaces": ["protocol", "server", "web"]` を書く
+- `web/package-lock.json` は消し、一番上の `package-lock.json` 1つにまとめる
+- server と web は `"@dj/protocol": "*"` を依存に書き、`import { ... } from "@dj/protocol"` で読む
+- 各ディレクトリでのコマンドは `npm run <script> -w web` のように一番上から実行できる
+- Cloudflare へのデプロイ（wrangler、OpenNext）は各ディレクトリから行う
 
 ## 2. protocol/（通信の約束事）
 
