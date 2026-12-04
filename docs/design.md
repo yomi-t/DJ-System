@@ -1,7 +1,7 @@
 # DJ-System 本実装の設計（ドラフト）
 
 > 前提: [requirements.md](./requirements.md) の要件と、`claude/spike-playback` ブランチでの実機検証の結果。
-> 【決めたい】の印がある項目は、実装前に決めたいこと。
+> 決まったことは 10 章にまとめた。
 
 ## 1. 全体構成
 
@@ -41,9 +41,9 @@ flowchart LR
 - ホストが持つルームの一覧は、iOS アプリの端末内に保存する
 - 横断的な検索や集計が必要になったら D1 を足す
 
-### ドメイン 【決めたい】
+### ドメイン
 
-Web と API を同じドメインに置く（例: `dj.example.com` の `/api/*` を api Worker、それ以外を web Worker）と、CORS と Cookie の扱いが楽になる。独自ドメインが用意できるまでは `*.workers.dev` の2つのホストで動かし、CORS を許可する。
+独自ドメインがあるので、Web と API を同じドメインに置く。`<ドメイン>/api/*` を api Worker、それ以外を web Worker へ振り分ける（Workers のルート設定）。同じドメインなので CORS の設定はいらない。
 
 ## 2. 識別と認証
 
@@ -55,10 +55,15 @@ Web と API を同じドメインに置く（例: `dj.example.com` の `/api/*` 
 
 - サーバーにはトークンのハッシュ（SHA-256）だけを保存する
 - 招待リンク: `https://<web>/r/{roomId}/{inviteKey}`。参加すると `memberToken` を保存し、`/r/{roomId}` へ移る
-- リンクの再発行: `inviteKey` を差し替える。古いリンクからは新しく参加できない。すでに参加している人はそのまま操作できる 【決めたい: 再発行で既存の参加者も締め出すか】
-- ホストが Web 版から曲を追加するときは、ふつうの参加者として参加する（ブロックなどホストの操作は iOS アプリで行う）
+- リンクの再発行: `inviteKey` を差し替える。古いリンクからは新しく参加できない。すでに参加している人はそのまま操作できる（締め出さない）
+- ホストは iOS アプリから、ゲストと同じ操作（追加、並べ替え、削除、再生操作）を `hostToken` で行う。ホストもルーム作成時に `members` に `role = host` で登録し、「誰が追加したか」にはホストのニックネームを出す
+- Web 版でホストが参加した場合は、ふつうの参加者として扱う（ブロックやリンク再発行は iOS アプリだけ）
 - ブロック: その参加者の `memberToken` を無効にし、接続中の WebSocket を閉じる。ニックネーム方式なので完全ではない（要件 7 の通り）
-- ルーム作成の乱用対策 【決めたい】: MVP は api Worker で IP ごとの回数制限だけ。公開時に App Attest などを検討する
+- ルーム作成の回数制限: **1台の端末につき1日10個まで**
+  - 端末の識別: iOS アプリが初回起動時にランダムな `deviceId` を作り、キーチェーンに保存する（アプリを消しても残る）。ルーム作成時に送る
+  - 数え方: `deviceId` ごとの回数を、回数制限用の Durable Object（`RateLimiter`、キー = `deviceId`）に日付ごとに数える（日本時間の0時で切り替え）
+  - `deviceId` は作り直せてしまうので、保険として IP アドレスごとにも1日50個までの上限を付ける（携帯回線は IP を共有するため、端末ごとより緩くする）
+  - 公開時に App Attest（本物のアプリからの要求かを確かめる仕組み）を足すか検討する
 
 ## 3. データモデル（Room Durable Object の SQLite）
 
@@ -77,9 +82,8 @@ queue_items(id,                        -- サーバーが発行する ID（ULID�
             position,                  -- upcoming 内の並び（整数。操作のたびに振り直す）
             status)                    -- upcoming | playing | played | removed
 
--- 操作履歴（誰が何をしたか、元に戻すため）
-ops(seq, type, actor_id, item_id, payload_json, created_at,
-    undone_by_seq)                     -- 元に戻された場合、その操作の seq
+-- 操作履歴（誰が何をしたか。表示するだけ）
+ops(seq, type, actor_id, item_id, payload_json, created_at)
 
 -- 再生履歴（ステーションの曲も含む）
 plays(id, source,                      -- queue | station
@@ -107,7 +111,7 @@ player_state(status,                   -- playing | paused | stopped
 
 | メソッドとパス | 誰が | 内容 |
 |---|---|---|
-| `POST /api/rooms` | iOS | ルーム作成。`{roomId, hostToken, inviteUrl}` を返す |
+| `POST /api/rooms` | iOS | ルーム作成。`{deviceId, name, hostNickname}` → `{roomId, hostToken, inviteUrl}`。1日の上限を超えたら 429 |
 | `POST /api/rooms/{id}/join` | Web | `{inviteKey, nickname}` → `{memberId, memberToken}` |
 | `POST /api/rooms/{id}/invite` | iOS | リンクの再発行。新しい `inviteUrl` を返す |
 | `GET /api/rooms/{id}/search?term=` | Web | カタログ検索（参加者のトークンが必要。誰でも使える中継にしないため） |
@@ -125,9 +129,9 @@ client → server
   queue.add      { clientOpId, songId }
   queue.move     { clientOpId, itemId, afterItemId | null }   // null = 先頭へ
   queue.remove   { clientOpId, itemId }
-  op.undo        { clientOpId, seq }
   player.command { clientOpId, command: "play" | "pause" | "skip", expectedPlayId? }
   member.block   { clientOpId, memberId, blocked }             // ホストだけ
+  // ※ queue.* と player.command はホスト（iOS）も同じものを送る
 
   // iOS（role = player）だけ
   player.started { clientOpId, source, itemId? | track{songId,…}, seedSongId?, at }
@@ -164,40 +168,29 @@ sequenceDiagram
 - iOS がつながっていないときは `ack { ok: false, error: "player_offline" }` を返し、Web に「ホストのアプリがオフライン」と出す
 - iOS からの `player.started` は「事実」として必ず受け入れる。たとえばゲストが削除した直後に、その曲が iOS で始まってしまった場合も、その曲を `playing` に戻して記録する
 
-## 5. 元に戻す（Undo）
+## 5. Apple Music
 
-- 対象は `queue.add` / `queue.move` / `queue.remove`。履歴の各行に「元に戻す」を出す（直前の操作に限らない）
-- 元に戻す操作もそれ自体が1つの操作として履歴に残る。やり直し（Redo）は作らない
-- 元に戻せないとき: 曲が再生中か再生済み / すでに元に戻されている。`ack` でエラーを返す
-
-| 操作 | 元に戻すと |
-|---|---|
-| 追加 | その曲を削除する |
-| 削除 | 削除前に前にあった曲の後ろへ戻す（その曲も無くなっていれば、近いところへ） |
-| 並べ替え | 移動前に前にあった曲の後ろへ戻す |
-
-## 6. Apple Music
-
-### 6.1 開発者トークン（Web の検索用）
+### 5.1 開発者トークン（Web の検索用）
 
 - api Worker が ES256 の JWT を作る（WebCrypto で署名）。有効期限は 12 時間程度にし、Worker のメモリに置いて使い回す
 - 秘密鍵（.p8）、Team ID、Key ID は `wrangler secret` に入れる。**リポジトリには絶対に入れない**（ローカルは `.dev.vars`。gitignore 済みにする）
 - iOS アプリは MusicKit が自動でトークンを用意するので、サーバーのトークンは使わない
 
-### 6.2 検索
+### 5.2 検索（Web）
 
 - `GET https://api.music.apple.com/v1/catalog/jp/search?types=songs&term=…&limit=25`
 - Cache API で同じ語の結果を数分キャッシュする
 - 参加者ごとに回数制限（例: 1分 30 回）
+- iOS アプリの検索は MusicKit の `MusicCatalogSearchRequest` で直接行う（サーバーを通さない）。追加はサーバーへ `queue.add { songId }` を送るだけ
 
-## 7. iOS アプリ
+## 6. iOS アプリ
 
-### 7.1 構成
+### 6.1 構成
 
 ```
 App
 ├─ RoomListView / CreateRoom            ルームの一覧と作成
-└─ RoomView                             再生中、操作、キュー、QR、参加者、履歴、保存
+└─ RoomView                             再生中、操作、キュー（並べ替え・削除）、検索と追加、QR、参加者、履歴、保存
      │
      ├─ RoomStore        (@Observable)  サーバー状態の写し（snapshot / update）。rev を管理
      ├─ RoomConnection                  WebSocket。再接続（間隔を延ばしながら）、ping、未送信の報告の再送
@@ -212,9 +205,10 @@ App
 
 - Swift 6、`@Observable`、既定のアクター分離は MainActor（検証版と同じ設定）
 - データの流れは一方向にする: サーバー → RoomStore → PlayerEngine → プレイヤー。PlayerEngine が見たこと（曲が始まった、終わった）は RoomConnection 経由でサーバーへ送り、サーバーからの `update` で RoomStore に戻ってくる
-- iOS アプリ内でのキュー操作（並べ替え、削除）も、Web と同じくサーバーへ送るだけにする。手元で直接書き換えない
+- iOS アプリ内でのキュー操作（追加、並べ替え、削除）も、Web と同じくサーバーへ送るだけにする。手元で直接書き換えず、サーバーからの `update` を待って反映する
+- 電波が切れている間の iOS からのキュー操作は受け付けない（「オフラインのため操作できません」と出す）。再生の報告と違って、後から送ると他の人の操作とぶつかるため
 
-### 7.2 PlayerEngine（検証で分かったことを引き継ぐ）
+### 6.2 PlayerEngine（検証で分かったことを引き継ぐ）
 
 基本ルールは検証版と同じ: **プレイヤーのキューの「現在より後ろ」を upcoming 全体と同じ並びにし、upcoming が空ならステーションを積む。**
 
@@ -233,28 +227,28 @@ App
 - 検証版では `ApplicationMusicPlayer.shared` を `nonisolated(unsafe)` で持っていた。本実装では `PlayerDriving` の中に閉じ込め、外からは触らない
 - `PlayerDriving` を介すので、「後ろを決め直す」「現在の曲が変わったときの判定」「重複スキップ」は偽のプレイヤーで単体テストを書ける（検証で何度も直した部分なので、テストで固める）
 
-### 7.3 オフライン
+### 6.3 オフライン
 
 - プレイヤーには upcoming 全体を積んであるので、電波が切れても受け取り済みの曲は流れ続ける（要件 5）
 - 切れている間の `player.started` / `player.ended` は手元の送信待ちに溜め、つながったら順に送る（`clientOpId` があるので重複しない）
 - アプリが落ちて起き直したときは、保存してある最後の `snapshot` で画面を出し、つながったら取り直す
 - 切れている間にサーバー側でキューが変わっていたら、再接続後の `snapshot` で `syncNext` をやり直す
 
-### 7.4 プレイリスト保存
+### 6.4 プレイリスト保存
 
 - `MusicLibrary.shared.createPlaylist(name:description:items:)` を使う
 - 対象: そのルームの `queue_items` のうち `played` / `playing` / `upcoming`（追加順ではなく、再生された順 → これからの順）。ステーションの曲は含めない
 - 名前の初期値: `DJ 2026/12/04 <ルーム名>`。保存前に変えられる
 
-### 7.5 CarPlay（最低限）
+### 6.5 CarPlay（最低限）
 
 - ApplicationMusicPlayer の Now Playing がそのまま CarPlay に出るはず。車のボタン（一時停止、スキップ）は iOS がプレイヤーへ直接伝える
 - 車のボタンでスキップされたときも、PlayerEngine は「現在の曲が変わった」として扱うので、追加の処理はいらない
 - 実車で確かめる（まだ未確認）
 
-## 8. Web 版
+## 7. Web 版
 
-### 8.1 画面
+### 7.1 画面
 
 | パス | 画面 |
 |---|---|
@@ -266,16 +260,16 @@ App
 - **再生中**: 曲名、アーティスト、アートワーク、進み具合（iOS の報告から推定）、追加した人。ステーションのときは「ステーション再生中（種: ○○）」と出す。再生 / 一時停止 / スキップのボタン
 - **キュー**: upcoming の一覧（追加した人つき）。ドラッグで並べ替え、スワイプか ⋯ で削除。末尾に「曲を追加」
 - **検索**: 検索欄と結果。タップで追加（追加したことを小さく知らせる）
-- **履歴**: 操作履歴（元に戻すボタンつき）と再生履歴（ステーションの曲は印つき）
+- **履歴**: 操作履歴（誰が何をしたか）と再生履歴（ステーションの曲は印つき）
 - 上部に接続状態（つながっていない、ホストのアプリがオフライン）
 
-### 8.2 実装
+### 7.2 実装
 
 - 画面はほぼクライアントコンポーネント。サーバー側でデータを取ることはほとんどない
 - WebSocket は1つのフック（`useRoom`）にまとめ、`snapshot` / `update` をそのまま状態に入れる。楽観的な先回り表示はしない（返事は速いので、送信中の印を出すだけ）
 - このリポジトリの Next.js 16.5 は以前と仕様が違うところがあるため、書く前に `web/node_modules/next/dist/docs/` を読む（`web/AGENTS.md` の通り）
 
-## 9. リポジトリ構成
+## 8. リポジトリ構成
 
 ```
 DJDriveIOS/          iOS アプリ（既存）
@@ -290,22 +284,24 @@ docs/
 - メッセージの型は `server/src/protocol.ts` に置き、Web からも読み込む。iOS 側は同じ形の `Codable` を手で書く
 - テスト: server は `@cloudflare/vitest-pool-workers` で Durable Object を動かして試す。iOS は PlayerEngine の単体テスト
 
-## 10. 進め方
+## 9. 進め方
 
 | 段階 | 内容 | 終わったと言える状態 |
 |---|---|---|
 | 1 | server: ルーム作成、参加、WebSocket、追加 / 並べ替え / 削除、snapshot | curl と wscat で一通り動く |
 | 2 | Web: 参加、キュー、検索と追加 | スマホから追加でき、複数の画面に同時に出る |
 | 3 | iOS: ルーム作成、QR、接続、PlayerEngine の移植 | 追加した曲が流れ、ステーションに切り替わる |
-| 4 | 再生操作（Web から）、再生履歴、元に戻す、ブロック、リンク再発行、プレイリスト保存 | 要件 4 章がすべて動く |
+| 4 | 再生操作（Web から）、iOS からの検索・追加・並べ替え・削除、再生履歴、ブロック、リンク再発行、作成数の制限、プレイリスト保存 | 要件 4 章がすべて動く |
 | 5 | 実車での確認（長時間、マップを前面、CarPlay、トンネル） | 要件 5 章の【未決】が埋まる |
 
 検証用の `spike/ws-server` と `claude/spike-playback` ブランチは、段階 3 が終わるまで比較用に残す。
 
-## 11. 決めたいこと（まとめ）
+## 10. 決まったこと
 
-1. 独自ドメインを用意するか（Web と API を同じドメインにするか）
-2. リンクを再発行したとき、すでに参加している人も締め出すか
-3. ルーム作成の乱用対策を MVP でどこまでやるか
-4. iOS アプリからもキューの並べ替えや削除をできるようにするか（MVP では表示だけでもよい）
-5. 元に戻すのは誰でも、誰の操作でもよいか（要件では誰でも並べ替え・削除できるので、そろえるなら誰でも）
+| 項目 | 決定 |
+|---|---|
+| ドメイン | 独自ドメインで、Web と API を同じドメインに置く |
+| リンクの再発行 | 既存の参加者は締め出さない |
+| ルーム作成の乱用対策 | 1台の端末につき1日10個まで（保険として IP ごとに1日50個まで） |
+| iOS アプリでのキュー操作 | 検索と追加、並べ替え、削除ができる |
+| 元に戻す | 作らない（操作履歴の表示は残す） |
