@@ -1,0 +1,6 @@
+// プロジェクト共通の設定。Xcode の Project > Info > Configurations で
+// Debug / Release の両方にこのファイルを指定する。
+//
+// 個人ごとの値（DEVELOPMENT_TEAM など）は Local.xcconfig に書く。
+// Local.xcconfig は Git 管理外。無くてもビルドは通る（`#include?` は任意 include）。
+#include? "Local.xcconfig"
