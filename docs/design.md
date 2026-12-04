@@ -55,6 +55,7 @@ flowchart LR
 
 - サーバーにはトークンのハッシュ（SHA-256）だけを保存する
 - 招待リンク: `https://<web>/r/{roomId}/{inviteKey}`。参加すると `memberToken` を保存し、`/r/{roomId}` へ移る
+- 参加者も招待リンクを共有できるよう、`snapshot` に今の `inviteUrl` を入れて渡す。再発行したら `update` で新しい URL を全員に配る（参加者が手元に持っている古いリンクを共有してしまわないように）。サーバーは `inviteKey` を平文でも持つ必要があるので、ハッシュではなくそのまま保存する（URL に載せて配るものなので秘密度は低い）
 - リンクの再発行: `inviteKey` を差し替える。古いリンクからは新しく参加できない。すでに参加している人はそのまま操作できる（締め出さない）
 - ホストは iOS アプリから、ゲストと同じ操作（追加、並べ替え、削除、再生操作）を `hostToken` で行う。ホストもルーム作成時に `members` に `role = host` で登録し、「誰が追加したか」にはホストのニックネームを出す
 - Web 版でホストが参加した場合は、ふつうの参加者として扱う（ブロックやリンク再発行は iOS アプリだけ）
@@ -67,7 +68,7 @@ flowchart LR
 
 ```sql
 -- ルーム（1行だけ）
-room(id, name, created_at, host_token_hash, invite_key_hash, rev)
+room(id, name, created_at, host_token_hash, invite_key, rev)
 
 -- 参加者
 members(id, nickname, role,            -- role: host | guest
@@ -139,7 +140,7 @@ client → server
   player.state   { status, mode, positionMs, at }
 
 server → client
-  snapshot  { rev, room, members, upcoming[], nowPlaying, recentPlays[], recentOps[] }
+  snapshot  { rev, room, members, upcoming[], nowPlaying, recentPlays[], recentOps[], inviteUrl }
   update    { rev, upcoming?, nowPlaying?, members?, op? }      // 変わった部分を丸ごと
   ack       { clientOpId, ok, error? }
   command   { command, expectedPlayId?, from }                  // iOS へだけ
