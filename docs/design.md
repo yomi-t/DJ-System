@@ -100,6 +100,7 @@ player_state(status,                   -- playing | paused | stopped
 
 - `rev` はルーム全体の版数。状態が変わるたびに1増やす
 - 1ルームの曲は多くても数百曲なので、並びは整数の `position` を振り直すだけで足りる
+- アートワークは、Apple Music API が返す URL のひな形（`…/{w}x{h}bb.jpg`）をそのまま保存し、表示する大きさに合わせて `{w}` `{h}` を埋める。画像は Apple の配信サーバーから直接読み込み、こちらのサーバーには置かない。ステーションの曲は iOS が MusicKit の `Artwork` から URL を取り、`player.started` で送る
 - 曲名やアートワークは追加時に保存しておく（毎回 Apple Music に問い合わせない）。曲の情報はサーバーが Apple Music API から取り直す（クライアントが送った値は信用しない）
 - 「当日の曲」（ステーションの種、重複スキップの判定に使う）= そのルームの `queue_items` のうち `removed` 以外
 
@@ -110,6 +111,7 @@ player_state(status,                   -- playing | paused | stopped
 | メソッドとパス | 誰が | 内容 |
 |---|---|---|
 | `POST /api/rooms` | iOS | ルーム作成。`{deviceId, name, hostNickname}` → `{roomId, hostToken, inviteUrl}`。1日の上限を超えたら 429 |
+| `GET /api/rooms/{id}/preview?k={inviteKey}` | Web | 参加画面用。ルーム名、ホストのニックネーム、参加人数、再生中の曲（曲名とアートワークの URL）だけを返す。`inviteKey` が正しいときだけ答える |
 | `POST /api/rooms/{id}/join` | Web | `{inviteKey, nickname}` → `{memberId, memberToken}` |
 | `POST /api/rooms/{id}/invite` | iOS | リンクの再発行。新しい `inviteUrl` を返す |
 | `GET /api/rooms/{id}/search?term=` | Web | カタログ検索（参加者のトークンが必要。誰でも使える中継にしないため） |
