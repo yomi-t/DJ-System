@@ -28,7 +28,7 @@ import Foundation
 import Observation
 import Combine
 import MusicKit
-import MediaPlayer
+import MediaPlayer  // MPNowPlayingInfoCenter / MPRemoteCommandCenter 用。MediaPlayer にも MusicPlayer という名前があるため、MusicKit 側は MusicKit.MusicPlayer と明示する
 
 enum PlaybackMode: String {
     case idle      // まだ何も再生していない
@@ -51,7 +51,7 @@ final class PlayerController {
     private(set) var nowPlaying: QueueItem?
     private(set) var played: [QueueItem] = []
     private(set) var mode: PlaybackMode = .idle
-    private(set) var status: MusicPlayer.PlaybackStatus = .stopped
+    private(set) var status: MusicKit.MusicPlayer.PlaybackStatus = .stopped
     private(set) var entryTitle: String = "-"
     private(set) var entrySubtitle: String = ""
     private(set) var entryArtwork: Artwork?
@@ -65,7 +65,7 @@ final class PlayerController {
     @ObservationIgnored private var songsToday: [Song] = []
 
     @ObservationIgnored private var lastEntryID: String?
-    @ObservationIgnored private var lastStatus: MusicPlayer.PlaybackStatus?
+    @ObservationIgnored private var lastStatus: MusicKit.MusicPlayer.PlaybackStatus?
     @ObservationIgnored private var suppressAdvance = false
     @ObservationIgnored private var isStartingStation = false
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
@@ -547,7 +547,7 @@ final class PlayerController {
         return nil
     }
 
-    private func describe(_ s: MusicPlayer.PlaybackStatus?) -> String {
+    private func describe(_ s: MusicKit.MusicPlayer.PlaybackStatus?) -> String {
         guard let s else { return "nil" }
         switch s {
         case .stopped: return "stopped"
