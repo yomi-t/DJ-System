@@ -1,8 +1,8 @@
 {
   "default-configuration": "Release",
   "configurations": [
-    "Debug",
-    "Release",
+    { "name": "Debug", "file": { "anchor": "Config", "relative-path": "Base.xcconfig" } },
+    { "name": "Release", "file": { "anchor": "Config", "relative-path": "Base.xcconfig" } },
   ],
   "localizations": {
     "development": "en",
@@ -14,6 +14,7 @@
     { "kind": "folder", "path": "DJDriveIOS", "target-membership": [ "DJDriveIOS" ] },
     { "kind": "folder", "path": "DJDriveIOSTests", "target-membership": [ "DJDriveIOSTests" ] },
     { "kind": "folder", "path": "DJDriveIOSUITests", "target-membership": [ "DJDriveIOSUITests" ] },
+    { "kind": "folder", "path": "Config", "target-membership": [ "DJDriveIOS" ] },
     {
       "kind": "group",
       "name": "Products",
