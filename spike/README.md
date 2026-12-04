@@ -161,7 +161,7 @@ Log タブに `時刻 [カテゴリ] 内容` で出る。主なカテゴリ:
 | `PlayerController` 全体 | 型名 `ApplicationMusicPlayer.Queue.Entry` が存在する | `MusicPlayer.Queue.Entry` に置換 |
 | `PlayerController.decideNext` | `player.queue.insert(_:position: .tail)`（Song 単体、`.tail`）で現在の直後に積める | `Queue(for:)` で作り直す（現在曲の再生位置が飛ぶ可能性） |
 | `PlayerController.startObserving` | `player.state` / `player.queue` の `objectWillChange` で変化を拾える。キュー差し替えで sink が切れる可能性 | 0.25 秒ポーリング併用済み |
-| `PlayerController.songID(of:)` | `Entry.item` が `.song(Song)`。ステーション供給曲では nil で `transientItem` に入る可能性 | 曲IDが取れない場合はタイトルで突き合わせ（曲長も取れず案B は entry 変化時に差し替え） |
+| `PlayerController.songID(of:)` | `Entry.item` が `.song(Song)`。ステーション供給曲では nil で `transientItem` に入る可能性 | 曲IDが取れない場合はタイトルで突き合わせ（曲長が取れないと終了予測は記録されない） |
 | `removeTrailingEntries` | `player.queue.entries` が `RangeReplaceableCollection`・Int 添字で `removeSubrange` により後続を削除できる | 後続を消せないと、追加曲がステーションの後ろに並ぶ（`player after current` で確認）。その場合は `Queue(for:)` での作り直しが必要 |
 | `decideNext`（ステーション） | `Station` を `queue.insert(_:position: .tail)` で積める | 失敗時は `checkQueueExhausted` → `startStation` に任せる（ステーション開始が曲の終了後になる） |
 | `decideNext`（ステーションの再生成） | 実機で確認済み: ステーションは後続を消しても再生成する。自前の曲の後ろにステーションの曲が現れても無視し、upcoming が空なら残りがそのまま続く | 想定外の並びなら `player after current` ログで確認 |
