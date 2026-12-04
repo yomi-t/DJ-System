@@ -2,23 +2,22 @@
 //  ContentView.swift
 //  DJDriveIOS
 //
-//  Created by TAIGA ITO on 2026/12/04.
+//  技術検証用のタブ UI（Queue / Search / Log / Settings）。
 //
 
 import SwiftUI
 
 struct ContentView: View {
     var body: some View {
-        VStack {
-            Image(systemName: "globe")
-                .imageScale(.large)
-                .foregroundStyle(.tint)
-            Text("Hello, world!")
+        TabView {
+            QueueView()
+                .tabItem { Label("Queue", systemImage: "music.note.list") }
+            SearchView()
+                .tabItem { Label("Search", systemImage: "magnifyingglass") }
+            LogView()
+                .tabItem { Label("Log", systemImage: "doc.text") }
+            SettingsView()
+                .tabItem { Label("Settings", systemImage: "gearshape") }
         }
-        .padding()
     }
-}
-
-#Preview {
-    ContentView()
 }
