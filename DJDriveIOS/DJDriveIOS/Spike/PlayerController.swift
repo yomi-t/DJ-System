@@ -29,6 +29,7 @@ import Observation
 import Combine
 import MusicKit
 import MediaPlayer  // MPNowPlayingInfoCenter / MPRemoteCommandCenter 用。MediaPlayer にも MusicPlayer という名前があるため、MusicKit 側は MusicKit.MusicPlayer と明示する
+import SwiftUI
 
 enum PlaybackMode: String {
     case idle      // まだ何も再生していない
@@ -58,7 +59,9 @@ final class PlayerController {
     private(set) var stationSeedTitle: String?
     private(set) var pendingStationSwitch = false
 
-    @ObservationIgnored private let player = ApplicationMusicPlayer.shared
+    // ApplicationMusicPlayer は Sendable ではないため、MainActor から play() などの async メソッドを呼ぶと
+    // Swift 6 ではデータ競合エラーになる。参照は不変の共有インスタンスで、本クラス(MainActor)からしか触らないので検査を外す。
+    @ObservationIgnored nonisolated(unsafe) private let player = ApplicationMusicPlayer.shared
     @ObservationIgnored private let logger: SpikeLogger
 
     /// 当日に追加された全曲（ステーションの種選び用。メモリのみ）
@@ -136,7 +139,11 @@ final class PlayerController {
                 // 案A が効いた: ステーション曲の直後に自前の曲が始まった
                 finishStationSwitch(via: "insertAfterCurrent (entry changed to our song)")
                 advanceOurQueue(to: entry)
-                Task { await self.enqueueMirror("post-station rebuild") { await self.rebuildUpcomingInPlayer() } }
+                Task {
+                    self.enqueueMirror("post-station rebuild") {
+                        await self.rebuildUpcomingInPlayer()
+                    }
+                }
             } else if pendingStationSwitch {
                 // 自前の曲ではないエントリが始まった = 案A は効かなかった（ステーションの次曲が始まってしまった）
                 let note = SpikeSettings.stationStrategy == .insertAfterCurrent
