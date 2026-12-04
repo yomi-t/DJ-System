@@ -88,9 +88,13 @@ final class PlayerController {
     @ObservationIgnored private var isStartingStation = false
     @ObservationIgnored private var isRecovering = false
     /// 最後に「次」として積んだ自前の曲（削除された曲がプレイヤーに残っているのを見つけるため）
-    /// プレイヤーの「現在より後ろ」に自分で積んだ自前の曲（先頭から順に）。
-    /// upcoming から削除されて空になったとき、プレイヤーに残った分を見分けるために使う。
-    @ObservationIgnored private var insertedOurs: [(id: MusicItemID, title: String)] = []
+    /// 自分で積んだ自前の曲の「エントリID」（キュー内で一意）。
+    /// 曲IDやタイトルだと、ステーションが同じ曲を流したときや、同じ曲の重複追加と区別できないため、エントリIDで見分ける。
+    /// 実機ログで、キューを読み込んだ直後は entries に反映されておらず、それを「不一致」とみなして積み直した結果、
+    /// 同じ曲が二重に積まれ、さらにその重複を「ステーションの曲」と誤認していた。その対策。
+    @ObservationIgnored private var ourEntryIDs: Set<String> = []
+    /// 再生開始時に読み込んだ最初の曲。エントリIDがまだ分からないので、最初のエントリ変更で曲IDで照合して登録する。
+    @ObservationIgnored private var pendingFirstSongID: MusicItemID?
     /// 最後の曲の末尾付近まで再生したのを見た（フォールバックの終了検知用）
     @ObservationIgnored private var sawNearEndOfLast = false
     /// 現在のエントリが一度でも playing になったか（読み込み直後の stopped を「終了」と誤判定しないため）
@@ -158,12 +162,19 @@ final class PlayerController {
         sawNearEndOfLast = false
         let modeBefore = mode
 
-        if let first = upcoming.first, matches(entry, song: first.song) {
+        let eid = "\(entry.id)"
+        if let pending = pendingFirstSongID, songID(of: entry) == pending {
+            ourEntryIDs.insert(eid)
+            pendingFirstSongID = nil
+        }
+        let isOurEntry = ourEntryIDs.contains(eid)
+
+        if isOurEntry, let first = upcoming.first, matches(entry, song: first.song) {
             promote(at: 0)
-        } else if let idx = upcoming.firstIndex(where: { matches(entry, song: $0.song) }) {
+        } else if isOurEntry, let idx = upcoming.firstIndex(where: { matches(entry, song: $0.song) }) {
             logger.log("queue", "advance: player skipped \(idx) of our items (desync?) -> promoting index \(idx)")
             promote(at: idx)
-        } else if let np = nowPlaying, matches(entry, song: np.song) {
+        } else if isOurEntry, let np = nowPlaying, matches(entry, song: np.song) {
             // 同じ曲のまま（entry ID だけ変わった）。何もしない
         } else {
             // 自前の曲ではない = ステーションのトラック
@@ -190,7 +201,6 @@ final class PlayerController {
         upcoming.removeSubrange(0...index)
         mode = .queue
         stationSeedTitle = nil
-        insertedOurs.removeFirst(min(index + 1, insertedOurs.count))
         logger.log("queue", "now playing (ours): '\(nowPlaying!.song.title)' added by \(nowPlaying!.addedBy); upcoming=\(upcoming.count)")
     }
 
@@ -302,7 +312,9 @@ final class PlayerController {
         if !upcoming.isEmpty {
             // 後ろの先頭 upcoming.count 個が upcoming と同じ並びなら、すでに確定済み
             if trailing.count >= upcoming.count,
-               zip(trailing, upcoming).allSatisfy({ pair in matches(pair.0, song: pair.1.song) }) {
+               zip(trailing, upcoming).allSatisfy({ pair in
+                   ourEntryIDs.contains("\(pair.0.id)") && matches(pair.0, song: pair.1.song)
+               }) {
                 return false
             }
             // 後続（古い並び・ステーションなど）を全部消して、upcoming 全体を積み直す。
@@ -313,10 +325,9 @@ final class PlayerController {
                 // VERIFY: queue.insert(_:position:) に曲の配列を渡せること、位置 .tail（MusicPlayer.Queue.EntryInsertionPosition）が存在する前提。
                 //         型名 ApplicationMusicPlayer.Queue.Entry（本ファイル全体で使用）も要確認。コンパイルが通らなければ MusicPlayer.Queue.Entry に直す。
                 try await player.queue.insert(songs, position: .tail)
-                insertedOurs = songs.map { ($0.id, $0.title) }
                 logger.log("queue", "UPCOMING SET (\(songs.count)): \(songs.map(\.title))")
+                await settleAndRecord(songs)
             } catch {
-                insertedOurs = []
                 logger.log("error", "UPCOMING insert failed: \(error)")
             }
             return true
@@ -324,10 +335,10 @@ final class PlayerController {
 
         // upcoming が空: 次 = ステーション
         var changed = false
-        if let head = trailing.first, let ins = insertedOurs.first, matches(head, id: ins.id, title: ins.title) {
-            // 積んであった自前の曲が upcoming から全部削除された。プレイヤーからも外す。
-            logger.log("queue", "UPCOMING: removed from upcoming -> clearing \(insertedOurs.map(\.title)) from player")
-            insertedOurs = []
+        let leftovers = trailing.filter { ourEntryIDs.contains("\($0.id)") }
+        if !leftovers.isEmpty {
+            // upcoming は空なのに、自分で積んだ曲が後ろに残っている（削除された / 重複して積まれた）。プレイヤーからも外す。
+            logger.log("queue", "UPCOMING: clearing leftover ours from player: \(leftovers.map(\.title))")
             if removeTrailingEntries() { changed = true }
         }
         if !entriesAfterCurrent().isEmpty {
@@ -383,6 +394,24 @@ final class PlayerController {
         return true
     }
 
+    /// 積んだ曲が entries に反映されるのを待ち（最大3秒）、そのエントリIDを「自分で積んだもの」として記録する。
+    /// 実機で、insert / キュー読み込みの直後は entries がすぐには変わらないことが分かったため。
+    /// 反映を待ってから次の処理（enqueueMirror の後続）に進むので、古い状態を見て二重に積むことがなくなる。
+    private func settleAndRecord(_ songs: [Song]) async {
+        let started = Date()
+        while Date().timeIntervalSince(started) < 3.0 {
+            let trailing = entriesAfterCurrent()
+            if trailing.count >= songs.count,
+               zip(trailing, songs).allSatisfy({ pair in matches(pair.0, song: pair.1) }) {
+                for e in trailing.prefix(songs.count) { ourEntryIDs.insert("\(e.id)") }
+                logger.log("queue", "UPCOMING reflected in player after \(ms(since: started)) ms")
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        logger.log("error", "UPCOMING not reflected after 3000 ms: player after current = \(entriesAfterCurrent().map(\.title))")
+    }
+
     private func entriesAfterCurrent() -> [ApplicationMusicPlayer.Queue.Entry] {
         let all = Array(player.queue.entries)
         guard let cur = player.queue.currentEntry,
@@ -419,11 +448,11 @@ final class PlayerController {
                     await startStation(reason: "play pressed with empty queue")
                     return
                 }
-                // upcoming 全体を読み込む。エントリ変更の処理が先頭を promote し、syncNext は一致を確認するだけになる。
-                let songs = upcoming.map(\.song)
-                player.queue = ApplicationMusicPlayer.Queue(for: songs, startingAt: first.song)
-                insertedOurs = songs.map { ($0.id, $0.title) }  // 先頭は promote 時に取り除かれる
-                logger.log("queue", "loaded \(songs.count) songs into player.queue (first='\(first.song.title)')")
+                // 先頭の1曲だけ読み込む。残りは、エントリ変更 → promote → syncNext が insert して反映を待つ。
+                // （全曲をまとめて読み込むと entries への反映が遅れ、syncNext が不一致とみなして二重に積んでいた）
+                pendingFirstSongID = first.song.id
+                player.queue = ApplicationMusicPlayer.Queue(for: [first.song])
+                logger.log("queue", "loaded first song '\(first.song.title)' into player.queue (\(upcoming.count - 1) more via syncNext)")
             }
             try await player.play()
             logger.log("player", "play() requested")
@@ -506,7 +535,6 @@ final class PlayerController {
             }
             if let np = nowPlaying { played.append(np) }
             nowPlaying = nil
-            insertedOurs = []
             stationSeedTitle = seed.title
             mode = .station
             player.queue = ApplicationMusicPlayer.Queue(for: [station])
