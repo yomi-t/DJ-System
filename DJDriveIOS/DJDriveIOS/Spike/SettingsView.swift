@@ -14,8 +14,6 @@ struct SettingsView: View {
 
     @AppStorage(SpikeSettings.wsURLKey) private var wsURL = ""
     @AppStorage(SpikeSettings.wsAutoConnectKey) private var autoConnect = false
-    @AppStorage(SpikeSettings.stationStrategyKey) private var strategyRaw = StationSwitchStrategy.insertAfterCurrent.rawValue
-    @AppStorage(SpikeSettings.rebuildModeKey) private var rebuildRaw = RebuildMode.partial.rawValue
     @AppStorage(SpikeSettings.idleTimerDisabledKey) private var idleDisabled = false
     @AppStorage(SpikeSettings.manualRemoteCommandsKey) private var manualRemote = false
 
@@ -49,12 +47,6 @@ struct SettingsView: View {
                 }
 
                 Section("実験オプション") {
-                    Picker("ステーション→キュー切替", selection: $strategyRaw) {
-                        ForEach(StationSwitchStrategy.allCases) { Text($0.label).tag($0.rawValue) }
-                    }
-                    Picker("並べ替え/削除の反映", selection: $rebuildRaw) {
-                        ForEach(RebuildMode.allCases) { Text($0.label).tag($0.rawValue) }
-                    }
                     Toggle("画面スリープを無効化（車載固定用）", isOn: $idleDisabled)
                         .onChange(of: idleDisabled) { _, v in
                             UIApplication.shared.isIdleTimerDisabled = v

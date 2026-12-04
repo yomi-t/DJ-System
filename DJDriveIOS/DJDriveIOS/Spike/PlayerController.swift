@@ -1,32 +1,37 @@
 //
 //  PlayerController.swift
-//  技術検証の中心。自前キュー（真実の源）を ApplicationMusicPlayer のキューへミラーし、
-//  キューが空になったらステーションへ、ステーション中に曲が追加されたら現在曲の終了後に切り替える。
+//  技術検証の中心。自前キュー（真実の源）と ApplicationMusicPlayer を同期する。
 //
-//  ■ ステーション切り替えの方針（質問3）
-//   ステーションのトラックは先が見えない（キューに全曲が並ばない）ため、「今の曲が終わった瞬間」を
-//   自分で検知して差し替えるのは難しい。候補:
-//    A) ステーション再生中に曲が追加されたら、player.queue.insert(_, position: .tail) で
-//       現在エントリの直後に積む（ステーション先読み分は削除）。OS 側が曲間を処理するので
-//       途切れ・切断が最小のはず。→ 既定。
-//    B) 再生位置(playbackTime)と曲長を 0.25 秒間隔でポーリングし、残り約 0.5 秒で queue を差し替え。
-//       アプリが動いていることが前提で精度は ±0.5 秒程度。曲長が取れなければ「次の曲が始まった瞬間」に差し替え。
-//    C) 現在エントリが変わった瞬間に差し替え（B のフォールバック。次曲の頭が数百 ms 流れる）。
-//   どれで切り替わったか、予測終了時刻とのズレ（秒）を [station] ログに出す。
+//  ■ 基本方針「次の1曲だけ決める」
+//   プレイヤーのキューには「現在のエントリ + 決めた次の1つ」だけを持たせる。
+//     次 = upcoming.first があればその曲、なければステーション
+//   決めるのはアプリ、曲の切り替えを実行するのは iOS。
+//   曲の終了時に決めるのではなく先に積んでおくので、アプリがバックグラウンドでサスペンドされても
+//   ギャップレスに次へ進む（これが「先に決める」理由）。
 //
-//  ■ キューが空になったときのステーション開始
-//   「最後の曲が終わった」ことをアプリで検知してから始める方式は、
-//    - 終了時に MusicKit がキュー先頭に戻って paused になる等、状態が読みにくい
-//    - 再生が止まるとバックグラウンドのアプリはすぐサスペンドされ、検知処理自体が動かない
-//   ため不安定だった。そこで「自前キューの最後の曲が始まった時点で、プレイヤーのキュー末尾に
-//   ステーションを先に積んでおく」方式にした（曲間の切り替えは OS が行うのでアプリが止まっていても続く）。
-//   曲の追加・並べ替え・削除で後続を積み直すときは、ステーションも一度外し、自前キューが空なら再度末尾に積む。
-//   旧来の「終了検知 → startStation」はフォールバックとして残している。
+//  ■ 次を決め直す（syncNext）タイミング
+//   - 現在エントリが変わったとき（自前の状態を更新した後）
+//   - 曲が追加された / 並べ替えられた / 削除されたとき（upcoming.first が変わらなければ何もしない）
+//   プレイヤーへの変更は enqueueMirror のチェーンで1つずつ直列に実行する。
+//
+//  ■ ステーション
+//   upcoming が空のとき、当日追加された曲（songsToday）からランダムに種を選び、そのステーションを次として積む。
+//   ステーション再生中・積んである間に曲が追加されたら、後続エントリを消して追加曲を次として積み直す
+//   （= 追加曲がステーションに置き換わって次になる）。
+//
+//  ■ 実機で分かったこと（重要）
+//   ステーションは、後続エントリを消しても再生成して補充し続ける。
+//   なので「後続を消して自前の曲を積んだ」直後でも、自前の曲の「後ろ」にステーションの曲が現れることがある。
+//   それは「次」より先なので無視してよい。その自前の曲が始まって upcoming が空なら、残っているステーションの曲が
+//   そのまま続く（"station (kept)"）。後続が何も無いときだけ、新しくランダムな種でステーションを取得する。
 //
 //  ■ 状態の対応関係
-//   upcoming  : まだ再生していない自前キュー（真実の源）。ここと「プレイヤーの現在エントリより後ろ」を一致させる
+//   upcoming  : まだ再生していない自前キュー（真実の源）
 //   nowPlaying: 自前キュー由来で再生中の曲（ステーション再生中は nil）
 //   played    : 再生済み
+//
+//  ■ フォールバック
+//   iOS 任せの切り替えが失敗してキューが空のまま止まったときだけ、checkQueueExhausted が拾って再開する。
 //
 //  Now Playing / リモートコマンド（質問4）:
 //   ApplicationMusicPlayer は自分で Now Playing 情報とリモートコマンドを扱うはずなので、
@@ -66,7 +71,6 @@ final class PlayerController {
     private(set) var entrySubtitle: String = ""
     private(set) var entryArtwork: Artwork?
     private(set) var stationSeedTitle: String?
-    private(set) var pendingStationSwitch = false
 
     // ApplicationMusicPlayer は Sendable ではないため、MainActor から play() などの async メソッドを呼ぶと
     // Swift 6 ではデータ競合エラーになる。参照は不変の共有インスタンスで、本クラス(MainActor)からしか触らないので検査を外す。
@@ -78,20 +82,19 @@ final class PlayerController {
 
     @ObservationIgnored private var lastEntryID: String?
     @ObservationIgnored private var lastStatus: MusicKit.MusicPlayer.PlaybackStatus?
-    @ObservationIgnored private var suppressAdvance = false
     @ObservationIgnored private var isStartingStation = false
-    /// プレイヤーのキュー末尾にステーションを積んである（自前キューの曲はもう無い）
-    @ObservationIgnored private var stationAppended = false
-    @ObservationIgnored private var isAppendingStation = false
+    @ObservationIgnored private var isRecovering = false
+    /// 最後に「次」として積んだ自前の曲（削除された曲がプレイヤーに残っているのを見つけるため）
+    @ObservationIgnored private var lastInsertedNext: (id: MusicItemID, title: String)?
     /// 最後の曲の末尾付近まで再生したのを見た（フォールバックの終了検知用）
     @ObservationIgnored private var sawNearEndOfLast = false
-    /// 現在の自前曲が一度でも playing になったか（読み込み直後の stopped を「終了」と誤判定しないため）
+    /// 現在のエントリが一度でも playing になったか（読み込み直後の stopped を「終了」と誤判定しないため）
     @ObservationIgnored private var hasPlayedCurrent = false
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var mirrorChain: Task<Void, Never>?
 
-    // ステーション切り替えの精度計測
+    // ステーション → 自前の曲の切り替えタイミング計測
     @ObservationIgnored private var switchRequestedAt: Date?
     @ObservationIgnored private var predictedStationEnd: Date?
 
@@ -137,74 +140,42 @@ final class PlayerController {
             handleEntryChange(entry, source: source)
         }
         checkQueueExhausted()
-        checkNearEndSwitch()
     }
+
+    // MARK: - 現在エントリが変わったとき
 
     private func handleEntryChange(_ entry: ApplicationMusicPlayer.Queue.Entry?, source: String) {
         logger.log("entry", "current -> '\(entry?.title ?? "nil")' songID=\(songID(of: entry)?.rawValue ?? "?") mode=\(mode.rawValue) via \(source)")
         logNowPlayingInfo()
-        guard let entry, !suppressAdvance else { return }
+        guard let entry else { return }
 
-        switch mode {
-        case .idle:
-            break
-        case .queue:
-            if upcoming.isEmpty, !isOurs(entry) {
-                // 自前キューの曲が尽きて、ステーションのトラックが始まった。
-                //  - 先積みしたステーション（stationAppended）
-                //  - 以前のステーションがキュー末尾で曲を供給し続けている（実機ログで確認: 後続を消しても再生成される）
-                if let np = nowPlaying { played.append(np) }
-                nowPlaying = nil
-                let how = stationAppended ? "pre-appended" : "previous station still feeding"
-                stationAppended = false
+        hasPlayedCurrent = false
+        sawNearEndOfLast = false
+        let modeBefore = mode
+
+        if let first = upcoming.first, matches(entry, song: first.song) {
+            promote(at: 0)
+        } else if let idx = upcoming.firstIndex(where: { matches(entry, song: $0.song) }) {
+            logger.log("queue", "advance: player skipped \(idx) of our items (desync?) -> promoting index \(idx)")
+            promote(at: idx)
+        } else if let np = nowPlaying, matches(entry, song: np.song) {
+            // 同じ曲のまま（entry ID だけ変わった）。何もしない
+        } else {
+            // 自前の曲ではない = ステーションのトラック
+            if let np = nowPlaying { played.append(np) }
+            nowPlaying = nil
+            if mode != .station {
                 mode = .station
-                logger.log("station", "STATION STARTED (\(how)) with '\(entry.title)' seed='\(stationSeedTitle ?? "?")'")
-                return
-            }
-            advanceOurQueue(to: entry)
-        case .station:
-            if pendingStationSwitch, let first = upcoming.first, songID(of: entry) == first.song.id {
-                // 案A が効いた: ステーション曲の直後に自前の曲が始まった
-                finishStationSwitch(via: "insertAfterCurrent (entry changed to our song)")
-                advanceOurQueue(to: entry)
-                Task {
-                    self.enqueueMirror("post-station rebuild") {
-                        await self.rebuildUpcomingInPlayer()
-                    }
-                }
-            } else if pendingStationSwitch {
-                // 自前の曲ではないエントリが始まった = 案A は効かなかった（ステーションの次曲が始まってしまった）
-                let note = SpikeSettings.stationStrategy == .insertAfterCurrent
-                    ? "switch MISSED (insert had no effect)" : "duration unknown or late; switching on entry change (next track head may leak)"
-                logger.log("station", "\(note): station advanced to '\(entry.title)'. replacing queue now")
-                Task { await self.replaceQueueWithUpcomingAndPlay(reason: "fallback after missed insert") }
+                logger.log("station", "STATION STARTED with '\(entry.title)' seed='\(stationSeedTitle ?? "?")' (from \(modeBefore.rawValue))")
             } else {
                 logger.log("station", "station track: '\(entry.title)' (\(entry.subtitle ?? ""))")
             }
         }
-    }
 
-    /// プレイヤーの現在エントリに合わせて自前キューの先頭を進める。
-    private func advanceOurQueue(to entry: ApplicationMusicPlayer.Queue.Entry) {
-        guard let id = songID(of: entry) else {
-            // VERIFY: entry.item が .song でない（nil 等）場合、曲IDで突き合わせできない。タイトルで代用する。
-            if let first = upcoming.first, first.song.title == entry.title {
-                promote(at: 0)
-            } else {
-                logger.log("queue", "advance: entry has no song id and title doesn't match upcoming.first")
-            }
-            return
+        if modeBefore == .station, mode == .queue {
+            finishStationSwitch()
         }
-        if let first = upcoming.first, first.song.id == id {
-            promote(at: 0)
-        } else if let np = nowPlaying, np.song.id == id {
-            // 同じ曲のまま（entry ID だけ変わった）
-        } else if let idx = upcoming.firstIndex(where: { $0.song.id == id }) {
-            logger.log("queue", "advance: player skipped \(idx) of our items (desync?) -> promoting index \(idx)")
-            promote(at: idx)
-        } else {
-            logger.log("queue", "advance: DESYNC. player current songID \(id.rawValue) not in our upcoming")
-        }
+        syncNext(reason: "entry changed")
     }
 
     private func promote(at index: Int) {
@@ -213,96 +184,48 @@ final class PlayerController {
         nowPlaying = upcoming[index]
         upcoming.removeSubrange(0...index)
         mode = .queue
-        sawNearEndOfLast = false
-        hasPlayedCurrent = false
+        stationSeedTitle = nil
+        lastInsertedNext = nil
         logger.log("queue", "now playing (ours): '\(nowPlaying!.song.title)' added by \(nowPlaying!.addedBy); upcoming=\(upcoming.count)")
-        if upcoming.isEmpty {
-            enqueueMirror("append station after last song") { await self.appendStationIfNeeded() }
-        }
     }
 
-    private func entriesAfterCurrent() -> [ApplicationMusicPlayer.Queue.Entry] {
-        let all = Array(player.queue.entries)
-        guard let cur = player.queue.currentEntry,
-              let idx = all.firstIndex(where: { $0.id == cur.id }) else { return [] }
-        return Array(all.dropFirst(idx + 1))
-    }
-
-    /// entry が自前キュー（再生中 or これから）の曲かどうか
-    private func isOurs(_ entry: ApplicationMusicPlayer.Queue.Entry) -> Bool {
-        guard let id = songID(of: entry) else {
-            // ステーション供給トラックは item が取れない可能性がある。タイトルで代用。
-            return nowPlaying?.song.title == entry.title || upcoming.contains { $0.song.title == entry.title }
+    /// ステーション → 自前の曲に切り替わったとき。追加時に記録した予測終了時刻とのズレを出す。
+    private func finishStationSwitch() {
+        let now = Date()
+        var msg = "SWITCH DONE."
+        if let req = switchRequestedAt {
+            msg += " added \(String(format: "%.1f", now.timeIntervalSince(req)))s ago."
         }
-        return nowPlaying?.song.id == id || upcoming.contains { $0.song.id == id }
-    }
-
-    /// 自前キューが空のとき、プレイヤーのキュー末尾にステーションを積む。
-    private func appendStationIfNeeded() async {
-        guard mode == .queue, upcoming.isEmpty, !stationAppended, !isAppendingStation else { return }
-        guard let seed = songsToday.randomElement() else {
-            logger.log("station", "append: no songs today to seed a station")
-            return
+        if let predicted = predictedStationEnd {
+            msg += " actual - predictedEnd = \(String(format: "%+.2f", now.timeIntervalSince(predicted)))s"
         }
-        isAppendingStation = true
-        defer { isAppendingStation = false }
-        do {
-            guard let station = try await fetchStation(for: seed) else {
-                logger.log("error", "append: no station for seed '\(seed.title)'")
-                return
-            }
-            // 取得中に曲が追加されていたら積まない
-            guard mode == .queue, upcoming.isEmpty else {
-                logger.log("station", "append: cancelled (queue changed while fetching)")
-                return
-            }
-            // 以前のステーションが末尾で曲を供給し続けているなら、新しく積まない（積むとその後ろに並ぶだけ）
-            let trailing = entriesAfterCurrent()
-            if !trailing.isEmpty, !trailing.contains(where: isOurs) {
-                stationAppended = true
-                logger.log("station", "append: skipped. previous station still feeding (\(trailing.map(\.title)))")
-                return
-            }
-            // VERIFY: Station（PlayableMusicItem）を queue.insert(_:position: .tail) で積めると仮定。
-            //         失敗する場合は下のフォールバック（終了検知 → startStation）に任せる。
-            try await player.queue.insert(station, position: .tail)
-            stationAppended = true
-            stationSeedTitle = seed.title
-            logger.log("station", "appended station '\(station.name)' (seed='\(seed.title)') to player queue tail")
-        } catch {
-            logger.log("error", "append station failed: \(error) -> will rely on end detection fallback")
-        }
+        logger.log("station", msg)
+        switchRequestedAt = nil
+        predictedStationEnd = nil
     }
 
     // MARK: - 追加 / 並べ替え / 削除
 
     func add(_ song: Song, addedBy: String) {
+        let wasEmpty = upcoming.isEmpty
         let item = QueueItem(song: song, addedBy: addedBy)
         upcoming.append(item)
         songsToday.append(song)
         logger.log("queue", "add '\(song.title)' by \(addedBy) (mode=\(mode.rawValue), upcoming=\(upcoming.count))")
 
-        switch mode {
-        case .idle:
-            break // 再生開始時にまとめてプレイヤーへ積む
-        case .queue where stationAppended || entriesAfterCurrent().contains(where: { !isOurs($0) }):
-            // 末尾にステーション（またはそのトラック）があるので、tail に積むとその後ろになってしまう。積み直す。
-            enqueueMirror("rebuild (remove appended station) for '\(song.title)'") { await self.rebuildUpcomingInPlayer() }
-        case .queue:
-            // VERIFY: queue.insert(_:position:) と位置 .tail / .afterCurrentEntry（MusicPlayer.Queue.EntryInsertionPosition）が存在する前提。
-            //         型名 ApplicationMusicPlayer.Queue.Entry（本ファイル全体で使用）も要確認。コンパイルが通らなければ MusicPlayer.Queue.Entry に直す。
-            enqueueMirror("insert tail '\(song.title)'") {
-                do {
-                    try await self.player.queue.insert(song, position: .tail)
-                    self.logger.log("queue", "player.queue.insert(.tail) OK")
-                } catch {
-                    self.logger.log("error", "player.queue.insert(.tail) failed: \(error)")
-                }
-                await self.verifyMirror()
+        // ステーション再生中に最初の曲が追加されたら、切り替えの精度計測用に「今のトラックの残り」を記録する
+        if mode == .station, wasEmpty {
+            switchRequestedAt = Date()
+            if let dur = currentSong()?.duration {
+                let remaining = max(0, dur - player.playbackTime)
+                predictedStationEnd = Date().addingTimeInterval(remaining)
+                logger.log("station", "added during station: current track remaining ~\(String(format: "%.1f", remaining))s")
+            } else {
+                predictedStationEnd = nil
+                logger.log("station", "added during station: duration unknown (entry.item not a song?)")
             }
-        case .station:
-            scheduleStationSwitch()
         }
+        syncNext(reason: "add")
     }
 
     /// WebSocket から曲IDだけが来たとき用。カタログから取得して追加する。
@@ -323,14 +246,19 @@ final class PlayerController {
     func move(from source: IndexSet, to destination: Int) {
         upcoming.move(fromOffsets: source, toOffset: destination)
         logger.log("queue", "reorder -> \(upcoming.map { $0.song.title }.joined(separator: " | "))")
-        enqueueMirror("rebuild after reorder") { await self.rebuildUpcomingInPlayer() }
+        syncNext(reason: "reorder")
     }
 
     func delete(at offsets: IndexSet) {
         let names = offsets.map { upcoming[$0].song.title }
         upcoming.remove(atOffsets: offsets)
         logger.log("queue", "delete \(names)")
-        enqueueMirror("rebuild after delete") { await self.rebuildUpcomingInPlayer() }
+        if upcoming.isEmpty {
+            // 追加曲が無くなったので、切り替え計測はやり直し
+            switchRequestedAt = nil
+            predictedStationEnd = nil
+        }
+        syncNext(reason: "delete")
     }
 
     /// プレイヤーへの変更は順番に1つずつ実行する（並べ替え連打で競合しないように）。
@@ -342,76 +270,121 @@ final class PlayerController {
         }
     }
 
-    /// 「現在エントリより後ろ」を自前の upcoming と一致させる。
-    private func rebuildUpcomingInPlayer() async {
-        guard mode != .idle else { return }
-        // 後続を消して積み直すので、末尾のステーションも消える
-        stationAppended = false
-        defer {
-            if mode == .queue, upcoming.isEmpty {
-                enqueueMirror("re-append station after rebuild") { await self.appendStationIfNeeded() }
-            }
+    // MARK: - 次の1つを決める
+
+    private func syncNext(reason: String) {
+        enqueueMirror("syncNext (\(reason))") {
+            await self.performSyncNext(reason: reason)
         }
-        let songs = upcoming.map(\.song)
-        let started = Date()
-        switch SpikeSettings.rebuildMode {
-        case .partial:
-            let all = Array(player.queue.entries)
-            guard let current = player.queue.currentEntry,
-                  let idx = all.firstIndex(where: { $0.id == current.id }) else {
-                logger.log("error", "rebuild(partial): current entry not found in player.queue.entries (count=\(all.count))")
-                return
-            }
-            if idx + 1 < all.count {
-                // VERIFY: entries は RangeReplaceableCollection で Int 添字、removeSubrange で後続を削除できると仮定。
-                //         動かない/反映されない場合は設定で「全再構築」を使う。
-                player.queue.entries.removeSubrange((idx + 1)..<all.count)
-            }
-            do {
-                if !songs.isEmpty {
-                    try await player.queue.insert(songs, position: .tail)
-                }
-                logger.log("queue", "rebuild(partial) OK: removed \(max(0, all.count - idx - 1)), inserted \(songs.count) in \(ms(since: started)) ms")
-            } catch {
-                logger.log("error", "rebuild(partial) insert failed: \(error)")
-            }
-        case .full:
-            guard let cur = currentSong() else {
-                logger.log("error", "rebuild(full): current song unknown")
-                return
-            }
-            let position = player.playbackTime
-            let wasPlaying = player.state.playbackStatus == .playing
-            suppressAdvance = true
-            defer { suppressAdvance = false }
-            player.queue = ApplicationMusicPlayer.Queue(for: [cur] + songs, startingAt: cur)
-            do {
-                try await player.prepareToPlay()
-                player.playbackTime = position  // VERIFY: prepareToPlay 後に playbackTime を設定して seek できるか
-                if wasPlaying { try await player.play() }
-                logger.log("queue", "rebuild(full) OK: restored to \(String(format: "%.1f", position))s in \(ms(since: started)) ms")
-            } catch {
-                logger.log("error", "rebuild(full) failed: \(error)")
-            }
-        }
-        await verifyMirror()
     }
 
-    /// プレイヤーの「現在エントリより後ろ」と upcoming のタイトル列を比較してログに出す。
-    private func verifyMirror() async {
-        try? await Task.sleep(for: .milliseconds(400))
-        guard mode == .queue || (mode == .station && pendingStationSwitch) else { return }
-        let all = Array(player.queue.entries)
-        let currentIdx = player.queue.currentEntry.flatMap { cur in all.firstIndex(where: { $0.id == cur.id }) } ?? -1
-        let actual = all.dropFirst(currentIdx + 1).map(\.title)
-        let expected = upcoming.map { $0.song.title }
-        // 自前キューの後ろにステーションのトラックが続くのは正常（ステーションは消しても再生成される）
-        if actual.prefix(expected.count).elementsEqual(expected) {
-            let tail = actual.count - expected.count
-            logger.log("queue", "MIRROR OK (\(expected.count) upcoming\(tail > 0 ? " + \(tail) station entries" : ""))")
-        } else {
-            logger.log("queue", "MIRROR MISMATCH expected=\(expected) actual=\(Array(actual))")
+    private func performSyncNext(reason: String) async {
+        guard mode != .idle, player.queue.currentEntry != nil else { return }
+        let started = Date()
+        let changed = await decideNext()
+        if changed {
+            // ステーションは後続を再生成することがあるので、少し待ってから実際の並びを見る
+            try? await Task.sleep(for: .milliseconds(400))
+            logger.log("queue", "syncNext (\(reason)) changed player queue in \(ms(since: started)) ms")
         }
+        logTrailing()
+    }
+
+    /// 次の1つをプレイヤーに反映する。プレイヤーのキューを変更したら true。
+    private func decideNext() async -> Bool {
+        let trailing = entriesAfterCurrent()
+
+        if let first = upcoming.first {
+            // 次 = upcoming.first
+            if let head = trailing.first, matches(head, song: first.song) {
+                return false  // すでに次として積んである
+            }
+            // 後続（ステーションなど）を全部消して、自前の曲を次として積む。
+            // 実機で、ステーションは消した後続を再生成する。自前の曲の「後ろ」に現れても「次」より先なので無視してよい。
+            guard removeTrailingEntries() else { return false }
+            do {
+                // VERIFY: queue.insert(_:position:) と位置 .tail（MusicPlayer.Queue.EntryInsertionPosition）が存在する前提。
+                //         型名 ApplicationMusicPlayer.Queue.Entry（本ファイル全体で使用）も要確認。コンパイルが通らなければ MusicPlayer.Queue.Entry に直す。
+                try await player.queue.insert(first.song, position: .tail)
+                lastInsertedNext = (first.song.id, first.song.title)
+                logger.log("queue", "NEXT = '\(first.song.title)' (upcoming)")
+            } catch {
+                logger.log("error", "NEXT insert '\(first.song.title)' failed: \(error)")
+            }
+            return true
+        }
+
+        // upcoming が空: 次 = ステーション
+        var changed = false
+        if let head = trailing.first, let ins = lastInsertedNext, matches(head, id: ins.id, title: ins.title) {
+            // 次として積んだ曲が upcoming から削除された。プレイヤーからも外す。
+            logger.log("queue", "NEXT: '\(ins.title)' was removed from upcoming -> clearing it from player")
+            lastInsertedNext = nil
+            if removeTrailingEntries() { changed = true }
+        }
+        if !entriesAfterCurrent().isEmpty {
+            // ステーションのアイテム、またはステーションが供給したトラックが後ろに残っている
+            logger.log("station", "NEXT = station (kept)")
+            return changed
+        }
+        if mode == .station {
+            // ステーション再生中の現在トラックが、後続を自分で供給するはず。別のステーションを重ねない。
+            // VERIFY: 後続が一時的に空に見えるだけの場合を想定。本当に止まったら checkQueueExhausted が拾う。
+            logger.log("station", "NEXT = station (current station is feeding; nothing to add)")
+            return changed
+        }
+        guard let seed = songsToday.randomElement() else {
+            logger.log("station", "NEXT: no songs today to seed a station")
+            return changed
+        }
+        do {
+            guard let station = try await fetchStation(for: seed) else {
+                logger.log("error", "NEXT: no station for seed '\(seed.title)'")
+                return changed
+            }
+            // 取得中に曲が追加された / 後続が増えたなら積まない（追加側の syncNext が処理する）
+            guard upcoming.isEmpty, mode != .idle, entriesAfterCurrent().isEmpty else {
+                logger.log("station", "NEXT: station insert cancelled (queue changed while fetching)")
+                return changed
+            }
+            // VERIFY: Station（PlayableMusicItem）を queue.insert(_:position: .tail) で積めると仮定。
+            //         失敗する場合は下のフォールバック（終了検知 → startStation）に任せる。
+            try await player.queue.insert(station, position: .tail)
+            stationSeedTitle = seed.title
+            logger.log("station", "NEXT = station '\(station.name)' seed='\(seed.title)'")
+            return true
+        } catch {
+            logger.log("error", "NEXT station insert failed: \(error) -> will rely on end detection fallback")
+            return changed
+        }
+    }
+
+    /// 現在エントリより後ろを全部消す。現在エントリが見つからなければ false。
+    @discardableResult
+    private func removeTrailingEntries() -> Bool {
+        let all = Array(player.queue.entries)
+        guard let current = player.queue.currentEntry,
+              let idx = all.firstIndex(where: { $0.id == current.id }) else {
+            logger.log("error", "removeTrailing: current entry not found in player.queue.entries (count=\(all.count))")
+            return false
+        }
+        if idx + 1 < all.count {
+            // VERIFY: entries は RangeReplaceableCollection で Int 添字、removeSubrange で後続を削除できると仮定。
+            player.queue.entries.removeSubrange((idx + 1)..<all.count)
+        }
+        return true
+    }
+
+    private func entriesAfterCurrent() -> [ApplicationMusicPlayer.Queue.Entry] {
+        let all = Array(player.queue.entries)
+        guard let cur = player.queue.currentEntry,
+              let idx = all.firstIndex(where: { $0.id == cur.id }) else { return [] }
+        return Array(all.dropFirst(idx + 1))
+    }
+
+    private func logTrailing() {
+        let titles = entriesAfterCurrent().prefix(8).map(\.title)
+        logger.log("queue", "player after current: [\(titles.joined(separator: ", "))]")
     }
 
     func dumpPlayerQueue() {
@@ -434,14 +407,13 @@ final class PlayerController {
         }
         do {
             if player.queue.currentEntry == nil || mode == .idle {
-                if upcoming.isEmpty {
+                guard let first = upcoming.first else {
                     await startStation(reason: "play pressed with empty queue")
                     return
                 }
-                suppressAdvance = false
-                player.queue = ApplicationMusicPlayer.Queue(for: upcoming.map(\.song))
-                mode = .queue
-                logger.log("queue", "loaded \(upcoming.count) songs into player.queue")
+                // 先頭の1曲だけ読み込む。エントリ変更の処理が promote して、次の1つは syncNext が積む。
+                player.queue = ApplicationMusicPlayer.Queue(for: [first.song])
+                logger.log("queue", "loaded first song '\(first.song.title)' into player.queue")
             }
             try await player.play()
             logger.log("player", "play() requested")
@@ -459,11 +431,11 @@ final class PlayerController {
         }
     }
 
-    // MARK: - ステーション
+    // MARK: - フォールバック / ステーション開始
 
-    /// フォールバック: ステーションを先に積めなかった場合に、キュー終了を検知してステーションを始める。
+    /// フォールバック: 次を積めておらず、キューが尽きて止まってしまったときに再開する。
     private func checkQueueExhausted() {
-        guard mode == .queue, upcoming.isEmpty, nowPlaying != nil, !stationAppended, !isStartingStation else { return }
+        guard mode != .idle, !isRecovering, !isStartingStation else { return }
         let st = player.state.playbackStatus
         if st == .playing {
             hasPlayedCurrent = true
@@ -473,6 +445,8 @@ final class PlayerController {
         // 実機ログで、キュー読み込み直後の一瞬 stopped のまま entry が変わり、ここで誤ってステーションを始めて
         // 1曲目を潰していた（"Queue was interrupted by another queue"）。一度再生されるまでは判定しない。
         guard hasPlayedCurrent else { return }
+        // 後ろに次のエントリがあるなら iOS が進める。何も無いときだけ拾う。
+        guard entriesAfterCurrent().isEmpty else { return }
         var reason: String?
         if st == .stopped {
             reason = "stopped"
@@ -483,8 +457,26 @@ final class PlayerController {
             reason = "paused after reaching end of last song"
         }
         if let reason {
+            hasPlayedCurrent = false
             sawNearEndOfLast = false
-            Task { await startStation(reason: "queue exhausted (\(reason), status=\(describe(st)))") }
+            Task { await recover(reason: "queue exhausted (\(reason), status=\(describe(st)))") }
+        }
+    }
+
+    private func recover(reason: String) async {
+        guard !isRecovering else { return }
+        isRecovering = true
+        defer { isRecovering = false }
+        if let first = upcoming.first {
+            logger.log("queue", "recover: \(reason) -> play upcoming.first '\(first.song.title)'")
+            player.queue = ApplicationMusicPlayer.Queue(for: [first.song])
+            do {
+                try await player.play()
+            } catch {
+                logger.log("error", "recover play failed: \(error)")
+            }
+        } else {
+            await startStation(reason: reason)
         }
     }
 
@@ -504,8 +496,7 @@ final class PlayerController {
             }
             if let np = nowPlaying { played.append(np) }
             nowPlaying = nil
-            stationAppended = false
-            pendingStationSwitch = false
+            lastInsertedNext = nil
             stationSeedTitle = seed.title
             mode = .station
             player.queue = ApplicationMusicPlayer.Queue(for: [station])
@@ -540,72 +531,6 @@ final class PlayerController {
         }
         let req = MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(stationID))
         return try await req.response().items.first
-    }
-
-    private func scheduleStationSwitch() {
-        guard !pendingStationSwitch else {
-            // 既に切り替え予約済み。案A なら後続の曲も積み直す。
-            if SpikeSettings.stationStrategy == .insertAfterCurrent {
-                enqueueMirror("station: rebuild with more songs") { await self.rebuildUpcomingInPlayer() }
-            }
-            return
-        }
-        pendingStationSwitch = true
-        switchRequestedAt = Date()
-        if let dur = currentSong()?.duration {
-            let remaining = max(0, dur - player.playbackTime)
-            predictedStationEnd = Date().addingTimeInterval(remaining)
-            logger.log("station", "switch scheduled: current track remaining ~\(String(format: "%.1f", remaining))s strategy=\(SpikeSettings.stationStrategy.rawValue)")
-        } else {
-            predictedStationEnd = nil
-            logger.log("station", "switch scheduled: duration unknown (entry.item not a song?) strategy=\(SpikeSettings.stationStrategy.rawValue)")
-        }
-        if SpikeSettings.stationStrategy == .insertAfterCurrent {
-            enqueueMirror("station: insert after current") { await self.rebuildUpcomingInPlayer() }
-        }
-        // replaceNearEnd の場合は checkNearEndSwitch() が監視する
-    }
-
-    private func checkNearEndSwitch() {
-        guard mode == .station, pendingStationSwitch, SpikeSettings.stationStrategy == .replaceNearEnd else { return }
-        guard let dur = currentSong()?.duration else { return } // 不明なら entry 変更時のフォールバックに任せる
-        if player.playbackTime >= dur - 0.5 {
-            Task { await self.replaceQueueWithUpcomingAndPlay(reason: "near end of station track") }
-        }
-    }
-
-    @ObservationIgnored private var isReplacing = false
-    private func replaceQueueWithUpcomingAndPlay(reason: String) async {
-        guard !isReplacing, !upcoming.isEmpty else { return }
-        isReplacing = true
-        defer { isReplacing = false }
-        let songs = upcoming.map(\.song)
-        player.queue = ApplicationMusicPlayer.Queue(for: songs)
-        do {
-            try await player.play()
-            // entry 変更の監視側が先に切り替え完了を記録している場合があるので二重に記録しない
-            if pendingStationSwitch { finishStationSwitch(via: "replaceQueue (\(reason))") }
-            observe("replace") // nowPlaying を進める
-        } catch {
-            logger.log("error", "replaceQueue failed: \(error)")
-        }
-    }
-
-    private func finishStationSwitch(via: String) {
-        let now = Date()
-        var msg = "SWITCH DONE via \(via)."
-        if let predicted = predictedStationEnd {
-            msg += " actual - predictedEnd = \(String(format: "%+.2f", now.timeIntervalSince(predicted)))s"
-        }
-        if let req = switchRequestedAt {
-            msg += " (request->switch \(String(format: "%.1f", now.timeIntervalSince(req)))s)"
-        }
-        logger.log("station", msg)
-        pendingStationSwitch = false
-        switchRequestedAt = nil
-        predictedStationEnd = nil
-        stationSeedTitle = nil
-        mode = .queue
     }
 
     // MARK: - Now Playing / リモートコマンド（質問4）
@@ -657,6 +582,16 @@ final class PlayerController {
         guard let item = entry?.item else { return nil }
         if case .song(let s) = item { return s.id }
         return nil
+    }
+
+    /// entry が指定の曲か。item が .song でなく曲IDが取れないときはタイトルで代用する。
+    private func matches(_ entry: ApplicationMusicPlayer.Queue.Entry, id: MusicItemID, title: String) -> Bool {
+        if let eid = songID(of: entry) { return eid == id }
+        return entry.title == title
+    }
+
+    private func matches(_ entry: ApplicationMusicPlayer.Queue.Entry, song: Song) -> Bool {
+        matches(entry, id: song.id, title: song.title)
     }
 
     private func currentSong() -> Song? {

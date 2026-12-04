@@ -69,7 +69,7 @@ struct QueueView: View {
         case .queue: return "queue（status: \(player.status)）"
         case .station:
             let seed = player.stationSeedTitle.map { "「\($0)」" } ?? ""
-            return "STATION MODE \(seed)\(player.pendingStationSwitch ? " / 切り替え予約済み" : "")"
+            return "STATION MODE \(seed)"
         }
     }
 }
