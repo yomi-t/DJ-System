@@ -3,8 +3,11 @@
 対象: `DJDriveIOS/DJDriveIOS/Spike/PlayerController.swift`
 
 - **自前キュー**: `nowPlaying`（再生中）/ `upcoming`（これから）/ `played`（再生済み）。正しい状態として扱う
-- **プレイヤーのキュー**: `ApplicationMusicPlayer.shared.queue`。実際に音を鳴らす。自前キューを写して合わせる
-- **mode**: `idle`（未再生）/ `queue`（自前キューを再生中）/ `station`（ステーション再生中）
+- **プレイヤーのキュー**: `ApplicationMusicPlayer.shared.queue`。実際に音を鳴らす
+- **mode**: `idle`（未再生）/ `queue`（自前の曲を再生中）/ `station`（ステーション再生中）
+- **基本ルール「次の1曲だけ決める」**: プレイヤーのキューは「現在の曲 + 決めた次の1つ」だけ。
+  次 = `upcoming` の先頭があればその曲、なければステーション。
+  決めるのはアプリ、切り替えを実行するのは iOS。先に積んでおくので、アプリがバックグラウンドでサスペンドされても途切れず次へ進む。
 
 ## 1. 全体像
 
@@ -16,9 +19,9 @@ flowchart LR
     UI[検索タブ] --> ADD2["add(song)"]
     ADD --> ADD2
     ADD2 --> OQ[(自前キュー)]
-    OQ -->|写す| PQ[(プレイヤーのキュー)]
+    OQ -->|"次を決め直す syncNext()"| PQ[(プレイヤーのキュー<br/>現在 + 次の1つ)]
     PQ -->|状態・現在の曲の変化<br/>Combine + 0.25秒ポーリング| OBS["observe()"]
-    OBS --> OQ
+    OBS -->|現在の曲が変わった| OQ
 ```
 
 ## 2. 状態（mode）の遷移
@@ -28,49 +31,73 @@ stateDiagram-v2
     [*] --> idle
     idle --> queue: ▶ 再生（upcoming に曲あり）
     idle --> station: ▶ 再生（upcoming が空）
-    queue --> station: 自前の曲が尽きて<br/>ステーションの曲が始まった
-    queue --> station: 予備: キュー終了を検知して<br/>ステーションを開始
-    station --> queue: 追加曲が始まった<br/>（SWITCH DONE）
+    queue --> station: 次に積んであったステーションの曲が始まった
+    station --> queue: 次に積んだ自前の曲が始まった（SWITCH DONE）
+    queue --> queue: 自前の曲が次の自前の曲へ
+    queue --> station: 予備: 止まったので<br/>ステーションを開始
 ```
 
-## 3. 曲を追加したとき
+## 3. 追加 / 並べ替え / 削除
 
 ```mermaid
 flowchart TD
-    A["add(song)"] --> B[upcoming に追加]
-    B --> C{mode}
-    C -->|idle| D[何もしない<br/>▶ 再生でまとめて積む]
-    C -->|queue| E{現在の曲の後ろに<br/>ステーションの曲がある?}
-    E -->|ない| F[プレイヤーのキュー末尾に追加]
-    E -->|ある| G[現在の曲より後ろを作り直す<br/>追加曲を先に、ステーションは後ろ]
-    C -->|station| H[切り替えを予約<br/>→ 5. へ]
-    F --> V[0.4秒後に MIRROR チェック]
-    G --> V
+    A["add / move / delete"] --> B[upcoming を更新]
+    B --> C{"mode = station かつ<br/>upcoming が空だった?"}
+    C -->|はい 追加のとき| D[今のトラックの残り時間から<br/>終了予測時刻を記録]
+    C -->|いいえ| E["syncNext()"]
+    D --> E
+    E --> F["enqueueMirror<br/>（プレイヤーへの変更は1つずつ順番に）"]
+    F --> G["次を決める（5. へ）<br/>upcoming の先頭が変わらなければ何もしない"]
 ```
 
 ## 4. 現在の曲が変わったとき
 
 ```mermaid
 flowchart TD
-    A[現在の曲が変わった] --> B{mode}
-    B -->|idle| Z[何もしない]
-    B -->|queue| C{upcoming が空 かつ<br/>自前の曲ではない?}
-    C -->|はい| D[ステーションが始まった<br/>mode = station]
-    C -->|いいえ| E[upcoming の先頭を<br/>nowPlaying に進める]
-    E --> F{upcoming が空?<br/>= 最後の曲が始まった}
-    F -->|いいえ| Z2[おわり]
-    F -->|はい| G["appendStationIfNeeded()"]
-    G --> H{後ろで前のステーションが<br/>曲を足し続けている?}
-    H -->|はい| I[積まない]
-    H -->|いいえ| J[当日の曲からランダムに1曲選び<br/>そのステーションを末尾に積む]
-    J --> K[最後の曲が終わると<br/>iOS がそのままステーションへ]
-    B -->|station| L{切り替え予約あり?}
-    L -->|なし| M[ステーションの曲としてログ]
-    L -->|あり・追加曲が始まった| N[SWITCH DONE<br/>mode = queue]
-    L -->|あり・ステーションの次の曲が始まった| O[切り替え失敗<br/>その場でキューを差し替える]
+    A[現在の曲が変わった] --> B{新しい曲は}
+    B -->|upcoming の先頭| C["promote<br/>nowPlaying を played へ<br/>先頭を nowPlaying に<br/>mode = queue"]
+    B -->|upcoming の2番目以降| D["ずれを記録して<br/>その位置を promote"]
+    B -->|今の nowPlaying と同じ曲| E[何もしない]
+    B -->|どれでもない| F["ステーションの曲<br/>nowPlaying を played へ<br/>nowPlaying = nil / mode = station"]
+    C --> G{"mode が station から<br/>queue になった?"}
+    D --> G
+    E --> H["syncNext()"]
+    F --> H
+    G -->|はい| I["SWITCH DONE をログ<br/>追加から何秒後か<br/>actual - predictedEnd"]
+    G -->|いいえ| H
+    I --> H
 ```
 
-## 5. ステーション再生中に曲が追加されたとき
+## 5. 次の1つを決める（syncNext）
+
+```mermaid
+flowchart TD
+    A["syncNext()"] --> A0{"mode = idle または<br/>現在のエントリなし?"}
+    A0 -->|はい| Z[何もしない]
+    A0 -->|いいえ| B{upcoming に曲がある?}
+    B -->|はい| C{"現在の直後が<br/>upcoming の先頭と同じ?"}
+    C -->|はい| Z1["何もしない"]
+    C -->|いいえ| D[現在より後ろを全部消す]
+    D --> E["先頭の曲を末尾に積む<br/>NEXT = 曲名 (upcoming)"]
+    E --> E2["ステーションが後ろを補充し直すことがある<br/>これは次より先なので無視"]
+    B -->|いいえ| F{"直後が、削除された<br/>自前の曲?"}
+    F -->|はい| F2[後続を消す]
+    F -->|いいえ| G
+    F2 --> G{後ろにエントリが残っている?}
+    G -->|はい| H["そのまま使う<br/>NEXT = station (kept)"]
+    G -->|いいえ| H2{mode = station?}
+    H2 -->|はい| H3["現在のステーションが供給する<br/>何もしない"]
+    H2 -->|いいえ| I[当日の曲からランダムに種を選ぶ]
+    I --> J[ステーションを取得]
+    J --> K{"まだ upcoming は空で<br/>後ろも空?"}
+    K -->|いいえ| Z2[積まない]
+    K -->|はい| L["ステーションを末尾に積む<br/>NEXT = station 名 seed=種"]
+    E2 --> M["player after current の一覧をログ"]
+    H --> M
+    L --> M
+```
+
+## 6. ステーション再生中に曲が追加されたとき
 
 ```mermaid
 sequenceDiagram
@@ -78,51 +105,32 @@ sequenceDiagram
     participant App as PlayerController
     participant P as プレイヤー
     G->>App: 曲を追加
-    App->>App: 切り替えを予約<br/>（今の曲の終了時刻を予測）
-    alt 方式A: 直後に差し込む（初期設定）
-        App->>P: 今の曲の後ろを消して、追加曲を積む
-        Note over P: ステーションは後ろに曲を補充し続ける
-        P-->>App: 今の曲が終わり、追加曲が始まる
-        App->>App: SWITCH DONE（予測とのズレを記録）<br/>mode = queue
-    else 方式B: 終わる直前に差し替える
-        loop 0.25秒ごと
-            App->>P: 再生位置を確認
-        end
-        App->>P: 残り0.5秒でキューごと差し替えて再生
-        App->>App: SWITCH DONE / mode = queue
-    end
-    Note over P: 追加曲が終わると、<br/>後ろのステーションがまた続きを流す
+    App->>App: upcoming に追加<br/>今のトラックの残りから終了時刻を予測
+    App->>P: 後続（ステーションの先読み）を全部消す
+    App->>P: 追加曲を末尾に積む
+    Note over P: ステーションは後ろに曲を補充し直すことがある
+    P-->>App: 今のトラックが終わり、追加曲が始まる
+    App->>App: promote / SWITCH DONE（予測とのズレを記録）<br/>mode = queue
+    App->>P: 次を決め直す（upcoming が空なら残りのステーションの曲が続く）
 ```
 
-## 6. 並べ替え・削除
+## 7. 予備: 止まったときの再開（checkQueueExhausted）
+
+iOS 任せの切り替えが失敗して、後ろに何も無いまま止まったときだけ働く。
 
 ```mermaid
 flowchart TD
-    A[並べ替え / 削除] --> B[upcoming を更新]
-    B --> C["enqueueMirror<br/>（プレイヤーへの変更を1つずつ順番に実行）"]
-    C --> D{設定: 反映方式}
-    D -->|部分| E[現在の曲より後ろを消して<br/>upcoming を入れ直す]
-    D -->|全体| F[キュー全体を作り直して<br/>再生位置を戻す]
-    E --> G{upcoming が空?}
-    F --> G
-    G -->|はい| H[ステーションを積み直す]
-    G -->|いいえ| I[0.4秒後に MIRROR チェック]
-    H --> I
-```
-
-## 7. 予備: キュー終了の判定（checkQueueExhausted）
-
-ステーションを先に積めなかったときだけ働く。
-
-```mermaid
-flowchart TD
-    A[0.25秒ごと] --> B{mode = queue かつ upcoming が空<br/>かつ nowPlaying あり<br/>かつ ステーション未積み?}
+    A[0.25秒ごと] --> B{"mode が idle ではない<br/>かつ 再開処理中ではない?"}
     B -->|いいえ| Z[何もしない]
     B -->|はい| C{再生中?}
     C -->|はい| D[一度再生された印を付ける<br/>終わり2秒前なら、その印も付ける]
     C -->|いいえ| E{一度再生された?}
     E -->|いいえ| Z2["何もしない<br/>（再生開始直後の一瞬の「停止」を<br/>終了と誤判定しないため）"]
-    E -->|はい| F{停止 / 現在の曲なし /<br/>終わり近くまで再生後に停止?}
-    F -->|はい| G[ステーションを開始<br/>mode = station]
-    F -->|いいえ| Z3[何もしない]
+    E -->|はい| E2{現在の曲の後ろにエントリがある?}
+    E2 -->|はい| Z3[何もしない<br/>iOS が進める]
+    E2 -->|いいえ| F{"停止 / 現在の曲なし /<br/>終わり近くまで再生後に停止?"}
+    F -->|いいえ| Z4[何もしない]
+    F -->|はい| G{upcoming に曲がある?}
+    G -->|はい| H["upcoming の先頭を再生"]
+    G -->|いいえ| I["startStation<br/>mode = station"]
 ```
