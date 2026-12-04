@@ -7,8 +7,8 @@ import SwiftUI
 import MusicKit
 
 struct QueueView: View {
-    @EnvironmentObject var player: PlayerController
-    @EnvironmentObject var socket: WebSocketClient
+    @Environment(PlayerController.self) private var player
+    @Environment(WebSocketClient.self) private var socket
 
     var body: some View {
         NavigationStack {

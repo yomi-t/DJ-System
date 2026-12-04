@@ -9,16 +9,16 @@ import SwiftUI
 
 @main
 struct DJDriveIOSApp: App {
-    @StateObject private var services = SpikeServices()
+    @State private var services = SpikeServices()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .environmentObject(services.logger)
-                .environmentObject(services.auth)
-                .environmentObject(services.player)
-                .environmentObject(services.socket)
+                .environment(services.logger)
+                .environment(services.auth)
+                .environment(services.player)
+                .environment(services.socket)
                 .task { await services.start() }
         }
         .onChange(of: scenePhase) { old, new in

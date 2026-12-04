@@ -8,7 +8,7 @@ import SwiftUI
 import UIKit
 
 @MainActor
-final class SpikeServices: ObservableObject {
+final class SpikeServices {
     let logger = SpikeLogger.shared
     let auth: AuthModel
     let player: PlayerController

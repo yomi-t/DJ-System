@@ -6,7 +6,7 @@
 import SwiftUI
 
 struct LogView: View {
-    @EnvironmentObject var logger: SpikeLogger
+    @Environment(SpikeLogger.self) private var logger
     @State private var confirmClear = false
 
     var body: some View {

@@ -25,6 +25,7 @@
 //
 
 import Foundation
+import Observation
 import Combine
 import MusicKit
 import MediaPlayer
@@ -43,36 +44,37 @@ struct QueueItem: Identifiable, Equatable {
 }
 
 @MainActor
-final class PlayerController: ObservableObject {
+@Observable
+final class PlayerController {
     // MARK: 画面用の状態
-    @Published private(set) var upcoming: [QueueItem] = []
-    @Published private(set) var nowPlaying: QueueItem?
-    @Published private(set) var played: [QueueItem] = []
-    @Published private(set) var mode: PlaybackMode = .idle
-    @Published private(set) var status: MusicPlayer.PlaybackStatus = .stopped
-    @Published private(set) var entryTitle: String = "-"
-    @Published private(set) var entrySubtitle: String = ""
-    @Published private(set) var entryArtwork: Artwork?
-    @Published private(set) var stationSeedTitle: String?
-    @Published private(set) var pendingStationSwitch = false
+    private(set) var upcoming: [QueueItem] = []
+    private(set) var nowPlaying: QueueItem?
+    private(set) var played: [QueueItem] = []
+    private(set) var mode: PlaybackMode = .idle
+    private(set) var status: MusicPlayer.PlaybackStatus = .stopped
+    private(set) var entryTitle: String = "-"
+    private(set) var entrySubtitle: String = ""
+    private(set) var entryArtwork: Artwork?
+    private(set) var stationSeedTitle: String?
+    private(set) var pendingStationSwitch = false
 
-    private let player = ApplicationMusicPlayer.shared
-    private let logger: SpikeLogger
+    @ObservationIgnored private let player = ApplicationMusicPlayer.shared
+    @ObservationIgnored private let logger: SpikeLogger
 
     /// 当日に追加された全曲（ステーションの種選び用。メモリのみ）
-    private var songsToday: [Song] = []
+    @ObservationIgnored private var songsToday: [Song] = []
 
-    private var lastEntryID: String?
-    private var lastStatus: MusicPlayer.PlaybackStatus?
-    private var suppressAdvance = false
-    private var isStartingStation = false
-    private var cancellables = Set<AnyCancellable>()
-    private var pollTimer: Timer?
-    private var mirrorChain: Task<Void, Never>?
+    @ObservationIgnored private var lastEntryID: String?
+    @ObservationIgnored private var lastStatus: MusicPlayer.PlaybackStatus?
+    @ObservationIgnored private var suppressAdvance = false
+    @ObservationIgnored private var isStartingStation = false
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var mirrorChain: Task<Void, Never>?
 
     // ステーション切り替えの精度計測
-    private var switchRequestedAt: Date?
-    private var predictedStationEnd: Date?
+    @ObservationIgnored private var switchRequestedAt: Date?
+    @ObservationIgnored private var predictedStationEnd: Date?
 
     init(logger: SpikeLogger) {
         self.logger = logger
@@ -83,6 +85,8 @@ final class PlayerController: ObservableObject {
     // MARK: - 監視
 
     private func startObserving() {
+        // ApplicationMusicPlayer の state / queue は Apple 側の ObservableObject なので、ここだけ Combine で購読する。
+        // （自前の型は @Observable を使う）
         // objectWillChange は「変更の直前」に呼ばれるので、次の RunLoop で値を読む。
         player.state.objectWillChange
             .sink { [weak self] _ in Task { @MainActor in self?.observe("state") } }
@@ -452,7 +456,7 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    private var isReplacing = false
+    @ObservationIgnored private var isReplacing = false
     private func replaceQueueWithUpcomingAndPlay(reason: String) async {
         guard !isReplacing, !upcoming.isEmpty else { return }
         isReplacing = true
@@ -488,7 +492,7 @@ final class PlayerController: ObservableObject {
 
     // MARK: - Now Playing / リモートコマンド（質問4）
 
-    private var remoteTokens: [(MPRemoteCommand, Any)] = []
+    @ObservationIgnored private var remoteTokens: [(MPRemoteCommand, Any)] = []
 
     /// ApplicationMusicPlayer が Now Playing を公開しているか確認するためのログ。
     private func logNowPlayingInfo() {

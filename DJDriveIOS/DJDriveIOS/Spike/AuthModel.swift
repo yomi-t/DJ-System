@@ -4,18 +4,20 @@
 //
 
 import Foundation
+import Observation
 import MusicKit
 
 @MainActor
-final class AuthModel: ObservableObject {
-    @Published var status: MusicAuthorization.Status = MusicAuthorization.currentStatus
+@Observable
+final class AuthModel {
+    var status: MusicAuthorization.Status = MusicAuthorization.currentStatus
     /// nil = 未取得
-    @Published var canPlayCatalogContent: Bool?
-    @Published var canBecomeSubscriber: Bool?
-    @Published var subscriptionError: String?
+    var canPlayCatalogContent: Bool?
+    var canBecomeSubscriber: Bool?
+    var subscriptionError: String?
 
-    private let logger: SpikeLogger
-    private var updatesTask: Task<Void, Never>?
+    @ObservationIgnored private let logger: SpikeLogger
+    @ObservationIgnored private var updatesTask: Task<Void, Never>?
 
     init(logger: SpikeLogger) {
         self.logger = logger

@@ -5,18 +5,20 @@
 //
 
 import Foundation
+import Observation
 import SwiftUI
 
-final class SpikeLogger: ObservableObject {
+@Observable
+final class SpikeLogger {
     static let shared = SpikeLogger()
 
     /// 画面表示用（直近 maxLines 行のみ保持。ファイルには全て残る）
-    @Published private(set) var lines: [String] = []
+    private(set) var lines: [String] = []
 
-    let fileURL: URL
-    private let maxLines = 3000
-    private let fileQueue = DispatchQueue(label: "spike.logger.file")
-    private let formatter: DateFormatter = {
+    @ObservationIgnored let fileURL: URL
+    @ObservationIgnored private let maxLines = 3000
+    @ObservationIgnored private let fileQueue = DispatchQueue(label: "spike.logger.file")
+    @ObservationIgnored private let formatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"

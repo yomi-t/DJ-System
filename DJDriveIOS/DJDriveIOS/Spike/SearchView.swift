@@ -7,8 +7,8 @@ import SwiftUI
 import MusicKit
 
 struct SearchView: View {
-    @EnvironmentObject var player: PlayerController
-    @EnvironmentObject var logger: SpikeLogger
+    @Environment(PlayerController.self) private var player
+    @Environment(SpikeLogger.self) private var logger
     @State private var term = ""
     @State private var results: [Song] = []
     @State private var searching = false

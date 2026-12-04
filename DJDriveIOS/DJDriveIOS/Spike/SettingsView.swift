@@ -8,9 +8,9 @@ import MusicKit
 import UIKit
 
 struct SettingsView: View {
-    @EnvironmentObject var auth: AuthModel
-    @EnvironmentObject var socket: WebSocketClient
-    @EnvironmentObject var player: PlayerController
+    @Environment(AuthModel.self) private var auth
+    @Environment(WebSocketClient.self) private var socket
+    @Environment(PlayerController.self) private var player
 
     @AppStorage(SpikeSettings.wsURLKey) private var wsURL = ""
     @AppStorage(SpikeSettings.wsAutoConnectKey) private var autoConnect = false

@@ -14,26 +14,28 @@
 //
 
 import Foundation
+import Observation
 
 @MainActor
-final class WebSocketClient: ObservableObject {
-    @Published private(set) var state: String = "disconnected"
-    @Published private(set) var lastMessage: String = "-"
-    @Published private(set) var receivedCount = 0
+@Observable
+final class WebSocketClient {
+    private(set) var state: String = "disconnected"
+    private(set) var lastMessage: String = "-"
+    private(set) var receivedCount = 0
 
     /// (songId, addedBy) を受け取ったときに呼ぶ。PlayerController 側で設定する。
-    var onAdd: ((String, String) async -> Void)?
+    @ObservationIgnored var onAdd: ((String, String) async -> Void)?
 
-    private let logger: SpikeLogger
-    private let session = URLSession(configuration: .default)
-    private var task: URLSessionWebSocketTask?
-    private var generation = 0          // 古いタスクのコールバックを無視するための世代番号
-    private var shouldRun = false
-    private var attempt = 0
-    private var connectedOnce = false
-    private var pingTask: Task<Void, Never>?
-    private var receiveTask: Task<Void, Never>?
-    private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private let logger: SpikeLogger
+    @ObservationIgnored private let session = URLSession(configuration: .default)
+    @ObservationIgnored private var task: URLSessionWebSocketTask?
+    @ObservationIgnored private var generation = 0          // 古いタスクのコールバックを無視するための世代番号
+    @ObservationIgnored private var shouldRun = false
+    @ObservationIgnored private var attempt = 0
+    @ObservationIgnored private var connectedOnce = false
+    @ObservationIgnored private var pingTask: Task<Void, Never>?
+    @ObservationIgnored private var receiveTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
 
     init(logger: SpikeLogger) {
         self.logger = logger
