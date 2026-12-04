@@ -14,6 +14,15 @@
 //    C) 現在エントリが変わった瞬間に差し替え（B のフォールバック。次曲の頭が数百 ms 流れる）。
 //   どれで切り替わったか、予測終了時刻とのズレ（秒）を [station] ログに出す。
 //
+//  ■ キューが空になったときのステーション開始
+//   「最後の曲が終わった」ことをアプリで検知してから始める方式は、
+//    - 終了時に MusicKit がキュー先頭に戻って paused になる等、状態が読みにくい
+//    - 再生が止まるとバックグラウンドのアプリはすぐサスペンドされ、検知処理自体が動かない
+//   ため不安定だった。そこで「自前キューの最後の曲が始まった時点で、プレイヤーのキュー末尾に
+//   ステーションを先に積んでおく」方式にした（曲間の切り替えは OS が行うのでアプリが止まっていても続く）。
+//   曲の追加・並べ替え・削除で後続を積み直すときは、ステーションも一度外し、自前キューが空なら再度末尾に積む。
+//   旧来の「終了検知 → startStation」はフォールバックとして残している。
+//
 //  ■ 状態の対応関係
 //   upcoming  : まだ再生していない自前キュー（真実の源）。ここと「プレイヤーの現在エントリより後ろ」を一致させる
 //   nowPlaying: 自前キュー由来で再生中の曲（ステーション再生中は nil）
@@ -68,6 +77,11 @@ final class PlayerController {
     @ObservationIgnored private var lastStatus: MusicKit.MusicPlayer.PlaybackStatus?
     @ObservationIgnored private var suppressAdvance = false
     @ObservationIgnored private var isStartingStation = false
+    /// プレイヤーのキュー末尾にステーションを積んである（自前キューの曲はもう無い）
+    @ObservationIgnored private var stationAppended = false
+    @ObservationIgnored private var isAppendingStation = false
+    /// 最後の曲の末尾付近まで再生したのを見た（フォールバックの終了検知用）
+    @ObservationIgnored private var sawNearEndOfLast = false
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var mirrorChain: Task<Void, Never>?
@@ -130,6 +144,15 @@ final class PlayerController {
         case .idle:
             break
         case .queue:
+            if stationAppended, !isOurs(entry) {
+                // 先に積んでおいたステーションのトラックが始まった
+                if let np = nowPlaying { played.append(np) }
+                nowPlaying = nil
+                stationAppended = false
+                mode = .station
+                logger.log("station", "STATION STARTED (pre-appended) with '\(entry.title)' seed='\(stationSeedTitle ?? "?")'")
+                return
+            }
             advanceOurQueue(to: entry)
         case .station:
             if pendingStationSwitch, let first = upcoming.first, songID(of: entry) == first.song.id {
@@ -178,7 +201,50 @@ final class PlayerController {
         nowPlaying = upcoming[index]
         upcoming.removeSubrange(0...index)
         mode = .queue
+        sawNearEndOfLast = false
         logger.log("queue", "now playing (ours): '\(nowPlaying!.song.title)' added by \(nowPlaying!.addedBy); upcoming=\(upcoming.count)")
+        if upcoming.isEmpty {
+            enqueueMirror("append station after last song") { await self.appendStationIfNeeded() }
+        }
+    }
+
+    /// entry が自前キュー（再生中 or これから）の曲かどうか
+    private func isOurs(_ entry: ApplicationMusicPlayer.Queue.Entry) -> Bool {
+        guard let id = songID(of: entry) else {
+            // ステーション供給トラックは item が取れない可能性がある。タイトルで代用。
+            return nowPlaying?.song.title == entry.title || upcoming.contains { $0.song.title == entry.title }
+        }
+        return nowPlaying?.song.id == id || upcoming.contains { $0.song.id == id }
+    }
+
+    /// 自前キューが空のとき、プレイヤーのキュー末尾にステーションを積む。
+    private func appendStationIfNeeded() async {
+        guard mode == .queue, upcoming.isEmpty, !stationAppended, !isAppendingStation else { return }
+        guard let seed = songsToday.randomElement() else {
+            logger.log("station", "append: no songs today to seed a station")
+            return
+        }
+        isAppendingStation = true
+        defer { isAppendingStation = false }
+        do {
+            guard let station = try await fetchStation(for: seed) else {
+                logger.log("error", "append: no station for seed '\(seed.title)'")
+                return
+            }
+            // 取得中に曲が追加されていたら積まない
+            guard mode == .queue, upcoming.isEmpty else {
+                logger.log("station", "append: cancelled (queue changed while fetching)")
+                return
+            }
+            // VERIFY: Station（PlayableMusicItem）を queue.insert(_:position: .tail) で積めると仮定。
+            //         失敗する場合は下のフォールバック（終了検知 → startStation）に任せる。
+            try await player.queue.insert(station, position: .tail)
+            stationAppended = true
+            stationSeedTitle = seed.title
+            logger.log("station", "appended station '\(station.name)' (seed='\(seed.title)') to player queue tail")
+        } catch {
+            logger.log("error", "append station failed: \(error) -> will rely on end detection fallback")
+        }
     }
 
     // MARK: - 追加 / 並べ替え / 削除
@@ -192,6 +258,9 @@ final class PlayerController {
         switch mode {
         case .idle:
             break // 再生開始時にまとめてプレイヤーへ積む
+        case .queue where stationAppended:
+            // 末尾にステーションがあるので、tail に積むとステーションの後ろになってしまう。積み直す。
+            enqueueMirror("rebuild (remove appended station) for '\(song.title)'") { await self.rebuildUpcomingInPlayer() }
         case .queue:
             // VERIFY: queue.insert(_:position:) と位置 .tail / .afterCurrentEntry（MusicPlayer.Queue.EntryInsertionPosition）が存在する前提。
             //         型名 ApplicationMusicPlayer.Queue.Entry（本ファイル全体で使用）も要確認。コンパイルが通らなければ MusicPlayer.Queue.Entry に直す。
@@ -249,6 +318,13 @@ final class PlayerController {
     /// 「現在エントリより後ろ」を自前の upcoming と一致させる。
     private func rebuildUpcomingInPlayer() async {
         guard mode != .idle else { return }
+        // 後続を消して積み直すので、末尾のステーションも消える
+        stationAppended = false
+        defer {
+            if mode == .queue, upcoming.isEmpty {
+                enqueueMirror("re-append station after rebuild") { await self.appendStationIfNeeded() }
+            }
+        }
         let songs = upcoming.map(\.song)
         let started = Date()
         switch SpikeSettings.rebuildMode {
@@ -300,7 +376,9 @@ final class PlayerController {
         guard mode == .queue || (mode == .station && pendingStationSwitch) else { return }
         let all = Array(player.queue.entries)
         let currentIdx = player.queue.currentEntry.flatMap { cur in all.firstIndex(where: { $0.id == cur.id }) } ?? -1
-        let actual = all.dropFirst(currentIdx + 1).map(\.title)
+        var actual = all.dropFirst(currentIdx + 1).map(\.title)
+        // 末尾に先積みしたステーションは比較対象外
+        if stationAppended, !actual.isEmpty { actual.removeLast() }
         let expected = upcoming.map { $0.song.title }
         if actual.elementsEqual(expected) {
             logger.log("queue", "MIRROR OK (\(expected.count) upcoming)")
@@ -356,18 +434,26 @@ final class PlayerController {
 
     // MARK: - ステーション
 
+    /// フォールバック: ステーションを先に積めなかった場合に、キュー終了を検知してステーションを始める。
     private func checkQueueExhausted() {
-        guard mode == .queue, upcoming.isEmpty, nowPlaying != nil, !isStartingStation else { return }
+        guard mode == .queue, upcoming.isEmpty, nowPlaying != nil, !stationAppended, !isStartingStation else { return }
         let st = player.state.playbackStatus
-        var ended = false
-        if st == .stopped {
-            ended = true
-        } else if st == .paused, let dur = currentSong()?.duration, player.playbackTime >= dur - 1.0 {
-            // VERIFY: 最後の曲が終わったとき status が .stopped になるのか、.paused で末尾に留まるのか不明。両方見ている。
-            ended = true
+        if st == .playing, let dur = currentSong()?.duration, player.playbackTime >= dur - 2.0 {
+            sawNearEndOfLast = true
         }
-        if ended {
-            Task { await startStation(reason: "queue exhausted (status=\(describe(st)))") }
+        guard st != .playing else { return }
+        var reason: String?
+        if st == .stopped {
+            reason = "stopped"
+        } else if player.queue.currentEntry == nil {
+            reason = "currentEntry=nil"
+        } else if sawNearEndOfLast {
+            // 終了後に先頭へ戻って paused になる / 末尾で paused のまま、のどちらも拾う
+            reason = "paused after reaching end of last song"
+        }
+        if let reason {
+            sawNearEndOfLast = false
+            Task { await startStation(reason: "queue exhausted (\(reason), status=\(describe(st)))") }
         }
     }
 
@@ -387,6 +473,7 @@ final class PlayerController {
             }
             if let np = nowPlaying { played.append(np) }
             nowPlaying = nil
+            stationAppended = false
             pendingStationSwitch = false
             stationSeedTitle = seed.title
             mode = .station
